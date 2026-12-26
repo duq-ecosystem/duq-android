@@ -1,0 +1,122 @@
+name: Android CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go-bridge/go.mod
+          cache-dependency-path: go-bridge/go.sum
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Node for OpenSpec
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate OpenSpec
+        run: npx --yes @fission-ai/openspec@2.4.1 validate --all --strict
+
+      - name: Test Go bridge
+        working-dir: go-bridge
+        run: go test -race -v ./...
+
+      - name: Install Android NDK and build-tools
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0" "ndk;27.0.12077973"
+
+      - name: Cache gomobile and Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/bin
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: android-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml', 'go-bridge/go.sum', 'app/build.gradle.kts') }}
+          restore-keys: android-${{ runner.os }}-
+
+      - name: Install gomobile
+        run: |
+          export PATH="$HOME/go/bin:$PATH"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
+          if ! command -v gomobile >/dev/null 2>&1 || ! command -v gobind >/dev/null 2>&1; then
+            go install golang.org/x/mobile/cmd/gomobile@latest
+            go install golang.org/x/mobile/cmd/gobind@latest
+            gomobile init
+          fi
+
+      - name: Prepare signing keystore
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/duq-node.p12"
+          echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/duq-node.p12" >> "$GITHUB_ENV"
+
+      - name: Build, test, and lint Android APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+          ANDROID_VERSION_NAME: ${{ github.sha }}
+        run: |
+          export PATH="$HOME/go/bin:$PATH"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
+          ./gradlew --no-daemon testDebugUnitTest lintDebug assembleRelease
+
+      - name: Verify signed APK and prepare release artifacts
+        run: |
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            APK_PATH="app/build/outputs/apk/release/app-release-unsigned.apk"
+          fi
+          mkdir -p dist
+          cp "$APK_PATH" dist/duq-node.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs dist/duq-node.apk
+          SHA256=$(sha256sum dist/duq-node.apk | awk '{print $1}')
+          printf '%s  duq-node.apk\n' "$SHA256" > dist/duq-node.apk.sha256
+          cat > dist/version.json <<EOF
+          {
+            "versionCode": ${{ github.run_number }},
+            "versionName": "${{ github.sha }}",
+            "sha256": "$SHA256",
+            "apkUrl": "https://github.com/duq-ecosystem/duq-android/releases/download/edge/duq-node.apk"
+          }
+          EOF
+
+      - name: Publish edge APK release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view edge >/dev/null 2>&1; then
+            gh release upload edge dist/duq-node.apk dist/duq-node.apk.sha256 dist/version.json --clobber
+          else
+            gh release create edge dist/duq-node.apk dist/duq-node.apk.sha256 dist/version.json \
+              --title "Duq Android Node (edge)" \
+              --notes "Latest signed edge build for commit ${{ github.sha }}" \
+              --prerelease
+          fi

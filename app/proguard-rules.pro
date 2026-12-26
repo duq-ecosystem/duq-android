@@ -1,0 +1,4 @@
+-keep class ai.duq.node.bridge.** { *; }
+-keep class go.** { *; }
+-dontwarn go.**
+-dontwarn io.github.jaredmdobson.concentus.**

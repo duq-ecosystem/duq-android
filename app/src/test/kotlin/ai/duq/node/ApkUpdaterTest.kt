@@ -1,0 +1,63 @@
+package ai.duq.node
+
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.io.File
+import java.security.MessageDigest
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class ApkUpdaterTest {
+    @Test
+    fun fetchManifestAndDownloadVerifiesSha256() {
+        val payload = "fake-signed-apk-payload".toByteArray()
+        val digest = MessageDigest.getInstance("SHA-256").digest(payload).joinToString("") { "%02x".format(it) }
+
+        MockWebServer().use { server ->
+            server.start()
+            val apkUrl = server.url("/duq-node.apk").toString()
+            server.enqueue(
+                MockResponse(
+                    code = 200,
+                    body = """{"versionCode":7,"versionName":"abc12345","sha256":"$digest","apkUrl":"$apkUrl"}""",
+                ),
+            )
+            server.enqueue(MockResponse(code = 200, body = String(payload)))
+
+            val updater = ApkUpdater(manifestUrl = server.url("/version.json").toString())
+            val manifest = updater.fetchManifest()
+            assertEquals(7, manifest.versionCode)
+            assertEquals("abc12345", manifest.versionName)
+
+            val ctx = RuntimeEnvironment.getApplication()
+            val out = updater.downloadAndVerify(ctx.cacheDir, manifest)
+            assertTrue(out.isFile)
+            assertEquals("fake-signed-apk-payload", out.readText())
+        }
+    }
+
+    @Test(expected = IllegalStateException::class)
+    fun downloadRejectsSha256Mismatch() {
+        MockWebServer().use { server ->
+            server.start()
+            server.enqueue(MockResponse(code = 200, body = "tampered-apk"))
+
+            val updater = ApkUpdater(manifestUrl = server.url("/version.json").toString())
+            val manifest = ReleaseManifest(
+                versionCode = 8,
+                versionName = "def67890",
+                sha256 = "0".repeat(64),
+                apkUrl = server.url("/duq-node.apk").toString(),
+            )
+            val cache = File(RuntimeEnvironment.getApplication().cacheDir, "mismatch-test")
+            updater.downloadAndVerify(cache, manifest)
+        }
+    }
+}

@@ -1,0 +1,5 @@
+schema: spec-driven
+context: |
+  duq-android is the standalone Android node application (ai.duq.node) for Duq.
+  It reuses github.com/duq-ecosystem/duq/pkg/nodemobile via gomobile bind and runs
+  an independent CI/CD pipeline producing signed release APKs.
