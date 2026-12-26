@@ -21,7 +21,7 @@ The Android node (`ai.duq.node`) pairs with a Duq core via `duq://pair?origin=..
 - **THEN** valid `duq://pair` and `/node-install/{token}` links claim credentials and invalid inputs return explicit errors
 
 ### Requirement: Native Android audio, call-only locks, and signed APK updater
-`app/` SHALL encode/decode 20 ms 16 kHz mono PCM16 frames using Concentus Opus (`AudioRecord` `VOICE_COMMUNICATION` + AEC, `AudioTrack` immediate flush on barge-in), keep `NodeForegroundService` in `connectedDevice`-only idle mode with zero wake/wifi locks and zero open `AudioRecord`s until `onCallActive(true)`, release audio and locks immediately on `onCallActive(false)`, persist encrypted node credentials via Android Keystore, and verify SHA-256 before launching package installation from `ApkUpdater`.
+`app/` SHALL stream 20 ms 16 kHz mono Opus (`AudioRecord` + AEC, `AudioTrack` flush), keep `NodeForegroundService` in `connectedDevice`-only idle (zero wake/wifi locks, zero open `AudioRecord`s) until `onCallActive(true)`, release audio and locks on `onCallActive(false)`, store credentials in Android Keystore, and verify SHA-256 in `ApkUpdater`.
 
 #### Scenario: Opus round-trip, encrypted config store, and SHA-256 update verification pass unit tests
 - **WHEN** `./gradlew testDebugUnitTest` executes

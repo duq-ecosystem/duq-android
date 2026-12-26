@@ -10,4 +10,4 @@ build/
 local.properties
 .idea/
 *.iml
-app/libs/*.aar
+app/libs/
