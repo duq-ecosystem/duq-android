@@ -98,8 +98,8 @@ class AndroidAudioBridge : AudioBridge {
         var offset = 0
         while (offset < buf.size && !closed.get()) {
             val n = rec.read(buf, offset, buf.size - offset)
-            if (n < 0) {
-                throw IllegalStateException("AudioRecord.read failed: $n")
+            if (n <= 0) {
+                throw EOFException("capture stopped ($n)")
             }
             offset += n
         }
@@ -107,6 +107,20 @@ class AndroidAudioBridge : AudioBridge {
             throw EOFException("audio bridge closed")
         }
         return offset.toLong()
+    }
+
+    override fun stopCapture() {
+        synchronized(recordLock) {
+            runCatching { echoCanceler?.release() }
+            runCatching { noiseSuppressor?.release() }
+            runCatching {
+                audioRecord?.stop()
+                audioRecord?.release()
+            }
+            echoCanceler = null
+            noiseSuppressor = null
+            audioRecord = null
+        }
     }
 
     override fun writePCM(pcm: ByteArray) {
@@ -134,23 +148,7 @@ class AndroidAudioBridge : AudioBridge {
         }
     }
 
-    override fun encodeOpus(pcm: ByteArray): ByteArray = codec.encode(pcm)
-
-    override fun decodeOpus(opus: ByteArray): ByteArray = codec.decode(opus)
-
-    fun close() {
-        closed.set(true)
-        synchronized(recordLock) {
-            runCatching { echoCanceler?.release() }
-            runCatching { noiseSuppressor?.release() }
-            runCatching {
-                audioRecord?.stop()
-                audioRecord?.release()
-            }
-            echoCanceler = null
-            noiseSuppressor = null
-            audioRecord = null
-        }
+    override fun stopPlayback() {
         synchronized(playLock) {
             runCatching {
                 audioTrack?.stop()
@@ -158,5 +156,15 @@ class AndroidAudioBridge : AudioBridge {
             }
             audioTrack = null
         }
+    }
+
+    override fun encodeOpus(pcm: ByteArray): ByteArray = codec.encode(pcm)
+
+    override fun decodeOpus(opus: ByteArray): ByteArray = codec.decode(opus)
+
+    fun close() {
+        closed.set(true)
+        stopCapture()
+        stopPlayback()
     }
 }

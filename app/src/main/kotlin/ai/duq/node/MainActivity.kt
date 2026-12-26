@@ -87,6 +87,7 @@ class MainActivity : ComponentActivity() {
                     onStart = { NodeForegroundService.start(this) },
                     onStop = { NodeForegroundService.stop(this) },
                     onPushToTalk = { NodeForegroundService.pushToTalk(this) },
+                    onHangUp = { NodeForegroundService.hangUp(this) },
                     onToggleMute = { NodeForegroundService.toggleMute(this) },
                     onCheckUpdate = { checkUpdate() },
                     onUnpair = { unpair() },
@@ -217,6 +218,7 @@ private fun DuqNodeScreen(
     onStart: () -> Unit,
     onStop: () -> Unit,
     onPushToTalk: () -> Unit,
+    onHangUp: () -> Unit,
     onToggleMute: () -> Unit,
     onCheckUpdate: () -> Unit,
     onUnpair: () -> Unit,
@@ -289,12 +291,18 @@ private fun DuqNodeScreen(
                 Text("VOICE", color = DuqColors.Muted, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
                 Spacer(Modifier.height(10.dp))
                 Button(
-                    onClick = onPushToTalk,
+                    onClick = if (runtime.callActive) onHangUp else onPushToTalk,
                     modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = DuqColors.Yellow, contentColor = DuqColors.OnYellow),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (runtime.callActive) DuqColors.Danger else DuqColors.Yellow,
+                        contentColor = if (runtime.callActive) DuqColors.Text else DuqColors.OnYellow,
+                    ),
                     shape = RoundedCornerShape(10.dp),
                 ) {
-                    Text("Push to Talk", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (runtime.callActive) "Hang up" else "Call Duq",
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

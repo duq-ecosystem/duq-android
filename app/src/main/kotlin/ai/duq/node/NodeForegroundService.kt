@@ -31,6 +31,7 @@ data class NodeRuntimeState(
     val running: Boolean = false,
     val connected: Boolean = false,
     val muted: Boolean = false,
+    val callActive: Boolean = false,
     val phase: String = "idle",
     val micLevel: Float = 0f,
     val userText: String = "",
@@ -44,6 +45,7 @@ class NodeForegroundService : Service() {
         const val ACTION_START = "ai.duq.node.action.START"
         const val ACTION_STOP = "ai.duq.node.action.STOP"
         const val ACTION_PUSH_TO_TALK = "ai.duq.node.action.PUSH_TO_TALK"
+        const val ACTION_HANG_UP = "ai.duq.node.action.HANG_UP"
         const val ACTION_TOGGLE_MUTE = "ai.duq.node.action.TOGGLE_MUTE"
         const val EXTRA_FROM_BOOT = "from_boot"
 
@@ -70,6 +72,12 @@ class NodeForegroundService : Service() {
         fun pushToTalk(context: Context) {
             context.startService(
                 Intent(context, NodeForegroundService::class.java).apply { action = ACTION_PUSH_TO_TALK },
+            )
+        }
+
+        fun hangUp(context: Context) {
+            context.startService(
+                Intent(context, NodeForegroundService::class.java).apply { action = ACTION_HANG_UP },
             )
         }
 
@@ -105,25 +113,28 @@ class NodeForegroundService : Service() {
                 executor.execute { session?.triggerListen() }
                 return START_STICKY
             }
+            ACTION_HANG_UP -> {
+                executor.execute { session?.stopListen() }
+                return START_STICKY
+            }
             ACTION_TOGGLE_MUTE -> {
                 executor.execute { session?.toggleMute() }
                 return START_STICKY
             }
             else -> {
-                val fromBoot = intent?.getBooleanExtra(EXTRA_FROM_BOOT, false) ?: false
-                promoteForeground(fromBoot)
+                promoteForeground(callActive = _state.value.callActive)
                 executor.execute { ensureStarted() }
                 return START_STICKY
             }
         }
     }
 
-    private fun promoteForeground(fromBoot: Boolean) {
+    private fun promoteForeground(callActive: Boolean) {
         val notification = buildNotification(_state.value)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
-            val serviceType = if (hasMic && !fromBoot) {
+            val serviceType = if (callActive && hasMic) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
@@ -146,7 +157,6 @@ class NodeForegroundService : Service() {
             updateNotification()
             return
         }
-        acquireLocks()
         val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         val bridge = if (hasMic) AndroidAudioBridge() else null
@@ -169,13 +179,22 @@ class NodeForegroundService : Service() {
             Bridge.startSession(
                 cfg,
                 bridge,
-                StatusListener { snap -> handleHud(snap) },
+                object : StatusListener {
+                    override fun onHud(event: HudEvent) {
+                        handleHud(event)
+                    }
+
+                    override fun onCallActive(active: Boolean) {
+                        handleCallActive(active)
+                    }
+                },
             )
         }.onSuccess { started ->
             session = started
         }.onFailure { err ->
             bridge?.close()
             audioBridge = null
+            releaseLocks()
             _state.value = NodeRuntimeState(
                 running = false,
                 error = err.message ?: err.javaClass.simpleName,
@@ -190,6 +209,7 @@ class NodeForegroundService : Service() {
             running = true,
             connected = snap.connected,
             muted = snap.muted,
+            callActive = snap.callActive,
             phase = snap.phase.ifBlank { "idle" },
             micLevel = snap.micLevel.toFloat(),
             userText = snap.userText,
@@ -197,6 +217,24 @@ class NodeForegroundService : Service() {
             statusText = snap.statusText,
             error = "",
         )
+        updateNotification()
+    }
+
+    private fun handleCallActive(active: Boolean) {
+        _state.value = _state.value.copy(
+            callActive = active,
+            phase = if (active) _state.value.phase else "idle",
+            micLevel = if (active) _state.value.micLevel else 0f,
+        )
+        if (active) {
+            acquireLocks()
+            promoteForeground(callActive = true)
+        } else {
+            audioBridge?.stopCapture()
+            audioBridge?.stopPlayback()
+            releaseLocks()
+            promoteForeground(callActive = false)
+        }
         updateNotification()
     }
 
@@ -209,7 +247,7 @@ class NodeForegroundService : Service() {
             runCatching { current?.stop() }
         }
         releaseLocks()
-        _state.value = NodeRuntimeState(running = false, statusText = "Stopped")
+        _state.value = NodeRuntimeState(running = false, callActive = false, statusText = "Stopped")
     }
 
     override fun onDestroy() {
@@ -282,6 +320,12 @@ class NodeForegroundService : Service() {
             Intent(this, NodeForegroundService::class.java).apply { action = ACTION_PUSH_TO_TALK },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val hangUpIntent = PendingIntent.getService(
+            this,
+            4,
+            Intent(this, NodeForegroundService::class.java).apply { action = ACTION_HANG_UP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val muteIntent = PendingIntent.getService(
             this,
             2,
@@ -296,19 +340,24 @@ class NodeForegroundService : Service() {
         )
         val summary = when {
             st.error.isNotBlank() -> st.error
-            st.connected -> "${st.phase} · ${if (st.muted) "muted" else "live"}"
+            st.callActive -> "On call with Duq · ${st.phase}${if (st.muted) " (muted)" else ""}"
+            st.connected -> "Idle · connected"
             st.statusText.isNotBlank() -> st.statusText
             else -> "Connecting"
         }
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("Duq Node")
             .setContentText(summary)
             .setContentIntent(openIntent)
             .setOngoing(true)
-            .addAction(0, "Talk", pttIntent)
-            .addAction(0, if (st.muted) "Unmute" else "Mute", muteIntent)
-            .addAction(0, "Stop", stopIntent)
-            .build()
+        if (st.callActive) {
+            builder.addAction(0, "Hang up", hangUpIntent)
+            builder.addAction(0, if (st.muted) "Unmute" else "Mute", muteIntent)
+        } else {
+            builder.addAction(0, "Call Duq", pttIntent)
+        }
+        builder.addAction(0, "Stop", stopIntent)
+        return builder.build()
     }
 }
