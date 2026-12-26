@@ -54,6 +54,7 @@ jobs:
             ~/go/bin
             ~/.gradle/caches
             ~/.gradle/wrapper
+            ~/.m2
           key: android-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml', 'go-bridge/go.sum', 'app/build.gradle.kts') }}
           restore-keys: android-${{ runner.os }}-
 

@@ -219,24 +219,28 @@ class NodeForegroundService : Service() {
     }
 
     private fun acquireLocks() {
-        if (wakeLock == null) {
-            val pm = getSystemService(POWER_SERVICE) as? PowerManager
-            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "duq:node")?.apply {
-                setReferenceCounted(false)
-                acquire()
+        runCatching {
+            if (wakeLock == null) {
+                val pm = getSystemService(POWER_SERVICE) as? PowerManager
+                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "duq:node")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
             }
         }
-        if (wifiLock == null) {
-            val wm = applicationContext.getSystemService(WIFI_SERVICE) as? WifiManager
-            @Suppress("DEPRECATION")
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            }
-            wifiLock = wm?.createWifiLock(mode, "duq:node")?.apply {
-                setReferenceCounted(false)
-                acquire()
+        runCatching {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(WIFI_SERVICE) as? WifiManager
+                @Suppress("DEPRECATION")
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(mode, "duq:node")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
             }
         }
     }
