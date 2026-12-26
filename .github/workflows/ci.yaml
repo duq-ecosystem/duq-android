@@ -68,12 +68,13 @@ jobs:
           fi
 
       - name: Prepare signing keystore
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/duq-node.p12"
-          echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/duq-node.p12" >> "$GITHUB_ENV"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/duq-node.p12"
+            echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/duq-node.p12" >> "$GITHUB_ENV"
+          fi
 
       - name: Build, test, and lint Android APK
         env:
