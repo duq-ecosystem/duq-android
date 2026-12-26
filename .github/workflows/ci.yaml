@@ -39,7 +39,7 @@ jobs:
         run: npx --yes @fission-ai/openspec@2.4.1 validate --all --strict
 
       - name: Test Go bridge
-        working-dir: go-bridge
+        working-directory: go-bridge
         run: go test -race -v ./...
 
       - name: Install Android NDK and build-tools
