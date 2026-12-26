@@ -82,11 +82,11 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          ANDROID_VERSION_CODE: ${{ github.run_number }}
           ANDROID_VERSION_NAME: ${{ github.sha }}
         run: |
           export PATH="$HOME/go/bin:$PATH"
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
+          export ANDROID_VERSION_CODE=$((100 + ${{ github.run_number }}))
           ./gradlew --no-daemon testDebugUnitTest lintDebug assembleRelease
 
       - name: Verify signed APK and prepare release artifacts
@@ -100,9 +100,10 @@ jobs:
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs dist/duq-node.apk
           SHA256=$(sha256sum dist/duq-node.apk | awk '{print $1}')
           printf '%s  duq-node.apk\n' "$SHA256" > dist/duq-node.apk.sha256
+          VERSION_CODE=$((100 + ${{ github.run_number }}))
           cat > dist/version.json <<EOF
           {
-            "versionCode": ${{ github.run_number }},
+            "versionCode": $VERSION_CODE,
             "versionName": "${{ github.sha }}",
             "sha256": "$SHA256",
             "apkUrl": "https://github.com/duq-ecosystem/duq-android/releases/download/edge/duq-node.apk"
