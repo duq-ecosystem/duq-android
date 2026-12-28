@@ -4,8 +4,10 @@ import ai.duq.node.bridge.Bridge
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -57,6 +59,7 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     private val updater = ApkUpdater()
@@ -65,6 +68,8 @@ class MainActivity : ComponentActivity() {
     private var inviteInput by mutableStateOf("")
     private var pairingBusy by mutableStateOf(false)
     private var updateBusy by mutableStateOf(false)
+    private var availableUpdate by mutableStateOf<ReleaseManifest?>(null)
+    private var pendingInstallApk: File? = null
     private var noticeText by mutableStateOf("")
     private var pendingCallAfterPermission = false
 
@@ -99,6 +104,7 @@ class MainActivity : ComponentActivity() {
                 DuqNodeScreen(
                     creds = credsState,
                     runtime = runtime,
+                    availableUpdate = availableUpdate,
                     inviteInput = inviteInput,
                     onInviteChange = { inviteInput = it },
                     pairingBusy = pairingBusy,
@@ -116,6 +122,18 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val pendingApk = pendingInstallApk
+        if (pendingApk != null && pendingApk.isFile && packageManager.canRequestPackageInstalls()) {
+            pendingInstallApk = null
+            noticeText = "Installing update..."
+            startActivity(updater.installIntent(this, pendingApk))
+            return
+        }
+        refreshUpdateBannerSilently()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -212,6 +230,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun refreshUpdateBannerSilently() {
+        if (updateBusy) return
+        lifecycleScope.launch {
+            val manifest = runCatching {
+                withContext(Dispatchers.IO) { updater.fetchManifest() }
+            }.getOrNull() ?: return@launch
+            availableUpdate = manifest.takeIf {
+                updater.isUpdateAvailable(it, BuildConfig.VERSION_CODE, BuildConfig.VERSION_NAME)
+            }
+        }
+    }
+
     private fun checkUpdate() {
         if (updateBusy) return
         updateBusy = true
@@ -220,9 +250,7 @@ class MainActivity : ComponentActivity() {
             val result = runCatching {
                 withContext(Dispatchers.IO) {
                     val manifest = updater.fetchManifest()
-                    if (manifest.versionName == BuildConfig.VERSION_NAME &&
-                        manifest.versionCode <= BuildConfig.VERSION_CODE
-                    ) {
+                    if (!updater.isUpdateAvailable(manifest, BuildConfig.VERSION_CODE, BuildConfig.VERSION_NAME)) {
                         null
                     } else {
                         updater.downloadAndVerify(cacheDir, manifest)
@@ -232,15 +260,35 @@ class MainActivity : ComponentActivity() {
             updateBusy = false
             result.onSuccess { apkFile ->
                 if (apkFile == null) {
+                    availableUpdate = null
                     noticeText = "Already up to date"
                 } else {
-                    noticeText = "Installing update..."
-                    startActivity(updater.installIntent(this@MainActivity, apkFile))
+                    availableUpdate = null
+                    installApkWithPreflight(apkFile)
                 }
             }.onFailure { err ->
-                noticeText = err.message ?: "Update failed"
+                val errMsg = err.message ?: "Update failed"
+                noticeText = errMsg
+                NodeForegroundService.reportClientError(this@MainActivity, "apk update: $errMsg")
             }
         }
+    }
+
+    private fun installApkWithPreflight(apkFile: File) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            pendingInstallApk = apkFile
+            noticeText = "Allow installing updates from Duq Node"
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName"),
+                ),
+            )
+            return
+        }
+        pendingInstallApk = null
+        noticeText = "Installing update..."
+        startActivity(updater.installIntent(this, apkFile))
     }
 
     private fun unpair() {
@@ -255,6 +303,7 @@ class MainActivity : ComponentActivity() {
 private fun DuqNodeScreen(
     creds: NodeCredentials?,
     runtime: NodeRuntimeState,
+    availableUpdate: ReleaseManifest?,
     inviteInput: String,
     onInviteChange: (String) -> Unit,
     pairingBusy: Boolean,
@@ -290,6 +339,49 @@ private fun DuqNodeScreen(
                 fontWeight = FontWeight.SemiBold,
             )
             StatusBadge(connected = runtime.connected, running = runtime.running)
+        }
+
+        if (availableUpdate != null) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = DuqColors.YellowSoft),
+                border = BorderStroke(1.dp, DuqColors.Yellow),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Update available",
+                            color = DuqColors.Text,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "build #${availableUpdate.versionCode} (${availableUpdate.versionName.take(8)})",
+                            color = DuqColors.Muted,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Button(
+                        onClick = onCheckUpdate,
+                        enabled = !updateBusy,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = DuqColors.Yellow,
+                            contentColor = DuqColors.OnYellow,
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text(if (updateBusy) "Updating..." else "Update now", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
         }
 
         if (creds == null) {

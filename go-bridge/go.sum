@@ -10,8 +10,8 @@ github.com/cncf/udpa/go v0.0.0-20201120205902-5459f2c99403/go.mod h1:WmhPx2Nbnht
 github.com/coder/websocket v1.8.17 h1:nA5x7JVYEZI8GU0EG97skw9fhLA7pmsODOSM8En1JdU=
 github.com/coder/websocket v1.8.17/go.mod h1:slZlZ2RCpBuY7SoXP2ua+STdhFHqyi8S9HbNrP06H18=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
-github.com/duq-ecosystem/duq v0.0.0-20261228153611-1300c61f3474 h1:FnTmGJXzQwmB5P6kaB1yQSldDMvgbYyuxEMRPTYqXoQ=
-github.com/duq-ecosystem/duq v0.0.0-20261228153611-1300c61f3474/go.mod h1:9omttOcGu6tMlsQrzlLV7MshPognMu8SuvPfJWaAW5U=
+github.com/duq-ecosystem/duq v0.0.0-20261228190028-2f0b9694a37a h1:abYZUofe8LvPiKMvcKAamOz1yQptWXZvr28PGcIBkqY=
+github.com/duq-ecosystem/duq v0.0.0-20261228190028-2f0b9694a37a/go.mod h1:9omttOcGu6tMlsQrzlLV7MshPognMu8SuvPfJWaAW5U=
 github.com/envoyproxy/go-control-plane v0.9.0/go.mod h1:YTl/9mNaCwkRvm6d1a2C3ymFceY/DCBVvsKhRF0iEA4=
 github.com/envoyproxy/go-control-plane v0.9.1-0.20191026205805-5f8ba28d4473/go.mod h1:YTl/9mNaCwkRvm6d1a2C3ymFceY/DCBVvsKhRF0iEA4=
 github.com/envoyproxy/go-control-plane v0.9.9-0.20210217033140-668b12f5399d/go.mod h1:cXg6YxExXjJnVBQHBLXeUAgxn2UodCpnH306RInaBQk=

@@ -50,6 +50,11 @@ class ApkUpdater(
             }
             return manifest
         }
+
+        internal fun cacheBustedUrl(rawUrl: String, nowMs: Long = System.currentTimeMillis()): String {
+            val sep = if ('?' in rawUrl) '&' else '?'
+            return "${rawUrl}${sep}t=$nowMs"
+        }
     }
 
     internal val connectTimeoutMillis: Int
@@ -58,8 +63,21 @@ class ApkUpdater(
     internal val readTimeoutMillis: Int
         get() = http.readTimeoutMillis
 
-    fun fetchManifest(): ReleaseManifest {
-        val req = Request.Builder().url(manifestUrl).get().build()
+    fun isUpdateAvailable(
+        manifest: ReleaseManifest,
+        currentVersionCode: Int,
+        currentVersionName: String,
+    ): Boolean =
+        manifest.versionCode > currentVersionCode ||
+            (manifest.versionCode == currentVersionCode && manifest.versionName != currentVersionName)
+
+    fun fetchManifest(nowMs: Long = System.currentTimeMillis()): ReleaseManifest {
+        val req = Request.Builder()
+            .url(cacheBustedUrl(manifestUrl, nowMs))
+            .header("Cache-Control", "no-cache")
+            .header("Pragma", "no-cache")
+            .get()
+            .build()
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 error("update check failed: HTTP ${resp.code}")
@@ -77,7 +95,7 @@ class ApkUpdater(
         }
     }
 
-    fun downloadAndVerify(cacheDir: File, manifest: ReleaseManifest): File {
+    fun downloadAndVerify(cacheDir: File, manifest: ReleaseManifest, nowMs: Long = System.currentTimeMillis()): File {
         val expectedHash = manifest.sha256.trim().lowercase()
         if (!SHA256_REGEX.matches(expectedHash) || manifest.apkUrl.isBlank()) {
             error("invalid release manifest for download")
@@ -87,7 +105,12 @@ class ApkUpdater(
         val tmp = File(dir, "duq-node.apk.tmp")
         val digest = MessageDigest.getInstance("SHA-256")
         try {
-            val req = Request.Builder().url(manifest.apkUrl).get().build()
+            val req = Request.Builder()
+                .url(cacheBustedUrl(manifest.apkUrl, nowMs))
+                .header("Cache-Control", "no-cache")
+                .header("Pragma", "no-cache")
+                .get()
+                .build()
             http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     error("APK download failed: HTTP ${resp.code}")

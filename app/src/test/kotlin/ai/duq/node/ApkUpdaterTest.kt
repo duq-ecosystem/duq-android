@@ -41,15 +41,26 @@ class ApkUpdaterTest {
             server.enqueue(MockResponse(code = 200, body = String(payload)))
 
             val updater = ApkUpdater(manifestUrl = server.url("/version.json").toString())
-            val manifest = updater.fetchManifest()
+            val manifest = updater.fetchManifest(nowMs = 1700000000123L)
             assertEquals(7, manifest.versionCode)
             assertEquals("abc12345", manifest.versionName)
+            assertTrue(updater.isUpdateAvailable(manifest, currentVersionCode = 6, currentVersionName = "old"))
+            assertTrue(updater.isUpdateAvailable(manifest, currentVersionCode = 7, currentVersionName = "different-sha"))
+            assertFalse(updater.isUpdateAvailable(manifest, currentVersionCode = 7, currentVersionName = "abc12345"))
+            assertFalse(updater.isUpdateAvailable(manifest, currentVersionCode = 8, currentVersionName = "newer"))
 
             val ctx = RuntimeEnvironment.getApplication()
-            val out = updater.downloadAndVerify(ctx.cacheDir, manifest)
+            val out = updater.downloadAndVerify(ctx.cacheDir, manifest, nowMs = 1700000000456L)
             assertTrue(out.isFile)
             assertEquals("fake-signed-apk-payload", out.readText())
             assertFalse(File(out.parentFile, "duq-node.apk.tmp").exists())
+
+            val req1 = server.takeRequest()
+            assertEquals("/version.json?t=1700000000123", req1.url.encodedPath + "?" + req1.url.encodedQuery)
+            assertEquals("no-cache", req1.headers["Cache-Control"])
+            val req2 = server.takeRequest()
+            assertEquals("/duq-node.apk?t=1700000000456", req2.url.encodedPath + "?" + req2.url.encodedQuery)
+            assertEquals("no-cache", req2.headers["Cache-Control"])
         }
     }
 

@@ -330,6 +330,13 @@ func (s *Session) Muted() bool {
 	return s != nil && s.ctrl.Muted()
 }
 
+// ReportError forwards a bounded client audio, permission, or updater error to core telemetry.
+func (s *Session) ReportError(msg string) {
+	if s != nil {
+		s.ctrl.ReportError(msg)
+	}
+}
+
 type bridgeRecorder struct {
 	bridge AudioBridge
 }

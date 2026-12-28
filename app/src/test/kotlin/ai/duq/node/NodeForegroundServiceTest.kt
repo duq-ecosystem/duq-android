@@ -83,15 +83,22 @@ class NodeForegroundServiceTest {
 
         class FakeHandle : NodeSessionHandle {
             var triggerCount = 0
+            var stopListenCount = 0
             var stopCount = 0
             var muted = false
+            val reportedErrors = CopyOnWriteArrayList<String>()
             override fun triggerListen() {
                 triggerCount++
             }
-            override fun stopListen() {}
+            override fun stopListen() {
+                stopListenCount++
+            }
             override fun toggleMute(): Boolean {
                 muted = !muted
                 return muted
+            }
+            override fun reportError(msg: String) {
+                reportedErrors.add(msg)
             }
             override fun stop() {
                 stopCount++
@@ -166,14 +173,27 @@ class NodeForegroundServiceTest {
         val activeNotif = shadowOf(nm).allNotifications.last()
         assertTrue((activeNotif.flags and Notification.FLAG_ONLY_ALERT_ONCE) != 0)
 
-        // 4. Hang up -> restores MODE_NORMAL
-        listener.onCallActive(false)
+        // 4. ACTION_REPORT_ERROR forwards client error to session.reportError
+        service.onStartCommand(Intent(app, NodeForegroundService::class.java).apply {
+            action = NodeForegroundService.ACTION_REPORT_ERROR
+            putExtra(NodeForegroundService.EXTRA_ERROR_MESSAGE, "AudioTrack write error (-3)")
+        }, 0, 3)
+        service.awaitIdleForTest()
+        assertEquals(listOf("AudioTrack write error (-3)"), startedHandles[1].reportedErrors)
+
+        // 5. ACTION_HANG_UP immediately clears callActive, invokes session.stopListen, and restores MODE_NORMAL
+        service.onStartCommand(Intent(app, NodeForegroundService::class.java).apply {
+            action = NodeForegroundService.ACTION_HANG_UP
+        }, 0, 4)
+        assertFalse("ACTION_HANG_UP must clear callActive synchronously", NodeForegroundService.state.value.callActive)
+        service.awaitIdleForTest()
+        assertEquals(1, startedHandles[1].stopListenCount)
         assertEquals(AudioManager.MODE_NORMAL, audioManager.mode)
 
-        // 5. Stop service
+        // 6. Stop service
         service.onStartCommand(Intent(app, NodeForegroundService::class.java).apply {
             action = NodeForegroundService.ACTION_STOP
-        }, 0, 3)
+        }, 0, 5)
         service.awaitIdleForTest()
         assertFalse(NodeForegroundService.state.value.running)
         controller.destroy()

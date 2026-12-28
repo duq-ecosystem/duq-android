@@ -77,6 +77,7 @@ internal interface NodeSessionHandle {
     fun triggerListen()
     fun stopListen()
     fun toggleMute(): Boolean
+    fun reportError(msg: String)
     fun stop()
 }
 
@@ -110,6 +111,7 @@ private class GoBridgeSessionHandle(private val inner: Session) : NodeSessionHan
     override fun triggerListen() = inner.triggerListen()
     override fun stopListen() = inner.stopListen()
     override fun toggleMute(): Boolean = inner.toggleMute()
+    override fun reportError(msg: String) = inner.reportError(msg)
     override fun stop() {
         inner.stop()
     }
@@ -123,7 +125,9 @@ class NodeForegroundService : Service() {
         const val ACTION_HANG_UP = "ai.duq.node.action.HANG_UP"
         const val ACTION_TOGGLE_MUTE = "ai.duq.node.action.TOGGLE_MUTE"
         const val ACTION_TOGGLE_SPEAKER = "ai.duq.node.action.TOGGLE_SPEAKER"
+        const val ACTION_REPORT_ERROR = "ai.duq.node.action.REPORT_ERROR"
         const val EXTRA_FROM_BOOT = "from_boot"
+        const val EXTRA_ERROR_MESSAGE = "error_message"
 
         private const val CHANNEL_ID = "duq_node_service"
         private const val NOTIFICATION_ID = 1001
@@ -179,6 +183,19 @@ class NodeForegroundService : Service() {
             runCatching {
                 context.startService(
                     Intent(context, NodeForegroundService::class.java).apply { action = ACTION_TOGGLE_SPEAKER },
+                )
+            }
+        }
+
+        fun reportClientError(context: Context, message: String) {
+            val trimmed = message.trim()
+            if (trimmed.isEmpty() || !_state.value.running) return
+            runCatching {
+                context.startService(
+                    Intent(context, NodeForegroundService::class.java).apply {
+                        action = ACTION_REPORT_ERROR
+                        putExtra(EXTRA_ERROR_MESSAGE, trimmed)
+                    },
                 )
             }
         }
@@ -268,7 +285,9 @@ class NodeForegroundService : Service() {
                 serviceScope.launch {
                     ensureStarted()
                     if (!hasRecordAudioPermission()) {
-                        _state.update { it.copy(error = "Microphone permission required") }
+                        val errMsg = "Microphone permission required"
+                        _state.update { it.copy(error = errMsg) }
+                        session?.reportError(errMsg)
                         updateNotification()
                         return@launch
                     }
@@ -278,9 +297,27 @@ class NodeForegroundService : Service() {
                 return START_STICKY
             }
             ACTION_HANG_UP -> {
+                _state.update { prev ->
+                    prev.copy(
+                        callActive = false,
+                        phase = "idle",
+                        micLevel = 0f,
+                    )
+                }
                 serviceScope.launch {
                     session?.stopListen()
                     audioBridge?.stopCallAudio()
+                    releaseLocks()
+                    promoteForeground(callActive = false)
+                }
+                return START_STICKY
+            }
+            ACTION_REPORT_ERROR -> {
+                val msg = intent.getStringExtra(EXTRA_ERROR_MESSAGE).orEmpty().trim()
+                if (msg.isNotEmpty()) {
+                    serviceScope.launch {
+                        session?.reportError(msg)
+                    }
                 }
                 return START_STICKY
             }
