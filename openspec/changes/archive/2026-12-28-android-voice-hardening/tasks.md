@@ -18,4 +18,4 @@
 ## 4. Verification, CI, Archive, and Signed Edge APK Release
 
 - [x] 4.1 Pass `openspec validate --all --strict`, `go test -race -v ./...`, and `./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug`
-- [ ] 4.2 Open PR, pass `Android CI`, merge to `master`, archive `android-voice-hardening`, and verify signed `edge` release (`duq-node.apk`, `duq-node.apk.sha256`, `version.json`)
+- [x] 4.2 Open PR, pass `Android CI`, merge to `master`, archive `android-voice-hardening`, and verify signed `edge` release (`duq-node.apk`, `duq-node.apk.sha256`, `version.json`)
