@@ -21,17 +21,24 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import java.io.File
-import java.util.concurrent.Executors
 
 data class NodeRuntimeState(
     val running: Boolean = false,
     val connected: Boolean = false,
     val muted: Boolean = false,
     val callActive: Boolean = false,
+    val speakerphone: Boolean = true,
     val phase: String = "idle",
     val micLevel: Float = 0f,
     val userText: String = "",
@@ -40,6 +47,74 @@ data class NodeRuntimeState(
     val error: String = "",
 )
 
+internal data class NotificationSignature(
+    val running: Boolean,
+    val connected: Boolean,
+    val callActive: Boolean,
+    val phase: String,
+    val muted: Boolean,
+    val statusText: String,
+    val error: String,
+)
+
+internal fun NodeRuntimeState.notificationSignature(): NotificationSignature =
+    NotificationSignature(
+        running = running,
+        connected = connected,
+        callActive = callActive,
+        phase = phase,
+        muted = muted,
+        statusText = statusText,
+        error = error,
+    )
+
+internal fun normalizeMicMeter(rms: Float, callActive: Boolean, muted: Boolean): Float {
+    if (!callActive || muted || rms <= 0f || !rms.isFinite()) return 0f
+    return (rms * 4.5f).coerceIn(0f, 1f)
+}
+
+internal interface NodeSessionHandle {
+    fun triggerListen()
+    fun stopListen()
+    fun toggleMute(): Boolean
+    fun stop()
+}
+
+internal data class SessionLaunchParams(
+    val name: String,
+    val title: String,
+    val revision: String,
+    val coreAddr: String,
+    val key: String,
+    val tlsPin: String,
+    val filesRoot: String,
+)
+
+internal data class HudSnapshotData(
+    val connected: Boolean = false,
+    val muted: Boolean = false,
+    val callActive: Boolean = false,
+    val phase: String = "idle",
+    val micLevel: Float = 0f,
+    val userText: String = "",
+    val assistantText: String = "",
+    val statusText: String = "",
+)
+
+internal interface SessionCallbacks {
+    fun onHud(snap: HudSnapshotData)
+    fun onCallActive(active: Boolean)
+}
+
+private class GoBridgeSessionHandle(private val inner: Session) : NodeSessionHandle {
+    override fun triggerListen() = inner.triggerListen()
+    override fun stopListen() = inner.stopListen()
+    override fun toggleMute(): Boolean = inner.toggleMute()
+    override fun stop() {
+        inner.stop()
+    }
+}
+
 class NodeForegroundService : Service() {
     companion object {
         const val ACTION_START = "ai.duq.node.action.START"
@@ -47,13 +122,19 @@ class NodeForegroundService : Service() {
         const val ACTION_PUSH_TO_TALK = "ai.duq.node.action.PUSH_TO_TALK"
         const val ACTION_HANG_UP = "ai.duq.node.action.HANG_UP"
         const val ACTION_TOGGLE_MUTE = "ai.duq.node.action.TOGGLE_MUTE"
+        const val ACTION_TOGGLE_SPEAKER = "ai.duq.node.action.TOGGLE_SPEAKER"
         const val EXTRA_FROM_BOOT = "from_boot"
 
         private const val CHANNEL_ID = "duq_node_service"
         private const val NOTIFICATION_ID = 1001
+        private const val CALL_WAKELOCK_TIMEOUT_MS = 60 * 60 * 1000L
 
         private val _state = MutableStateFlow(NodeRuntimeState())
         val state: StateFlow<NodeRuntimeState> = _state.asStateFlow()
+
+        internal fun resetStateForTests() {
+            _state.value = NodeRuntimeState()
+        }
 
         fun start(context: Context, fromBoot: Boolean = false) {
             val intent = Intent(context, NodeForegroundService::class.java).apply {
@@ -64,35 +145,95 @@ class NodeForegroundService : Service() {
         }
 
         fun stop(context: Context) {
-            context.startService(
-                Intent(context, NodeForegroundService::class.java).apply { action = ACTION_STOP },
-            )
+            runCatching {
+                context.startService(
+                    Intent(context, NodeForegroundService::class.java).apply { action = ACTION_STOP },
+                )
+            }
         }
 
         fun pushToTalk(context: Context) {
-            context.startService(
-                Intent(context, NodeForegroundService::class.java).apply { action = ACTION_PUSH_TO_TALK },
-            )
+            val intent = Intent(context, NodeForegroundService::class.java).apply {
+                action = ACTION_PUSH_TO_TALK
+            }
+            ContextCompat.startForegroundService(context, intent)
         }
 
         fun hangUp(context: Context) {
-            context.startService(
-                Intent(context, NodeForegroundService::class.java).apply { action = ACTION_HANG_UP },
-            )
+            runCatching {
+                context.startService(
+                    Intent(context, NodeForegroundService::class.java).apply { action = ACTION_HANG_UP },
+                )
+            }
         }
 
         fun toggleMute(context: Context) {
-            context.startService(
-                Intent(context, NodeForegroundService::class.java).apply { action = ACTION_TOGGLE_MUTE },
-            )
+            runCatching {
+                context.startService(
+                    Intent(context, NodeForegroundService::class.java).apply { action = ACTION_TOGGLE_MUTE },
+                )
+            }
+        }
+
+        fun toggleSpeaker(context: Context) {
+            runCatching {
+                context.startService(
+                    Intent(context, NodeForegroundService::class.java).apply { action = ACTION_TOGGLE_SPEAKER },
+                )
+            }
         }
     }
 
-    private val executor = Executors.newSingleThreadExecutor()
-    private var session: Session? = null
+    private val serviceDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val serviceScope = CoroutineScope(SupervisorJob() + serviceDispatcher)
+    private val notificationLock = Any()
+
+    private var session: NodeSessionHandle? = null
     private var audioBridge: AndroidAudioBridge? = null
+    private var activeCreds: NodeCredentials? = null
+    private var lastNotificationSignature: NotificationSignature? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+
+    internal var cipherProviderOverride: NodeConfigStore.CipherProvider? = null
+    internal var onNotificationPostedForTest: (() -> Unit)? = null
+    internal var sessionStarter: (SessionLaunchParams, AndroidAudioBridge?, SessionCallbacks) -> NodeSessionHandle =
+        { params, audio, callbacks ->
+            val cfg = NodeConfig().apply {
+                name = params.name
+                title = params.title
+                revision = params.revision
+                coreAddr = params.coreAddr
+                key = params.key
+                tlsPin = params.tlsPin
+                filesRoot = params.filesRoot
+            }
+            val listener = object : StatusListener {
+                override fun onHud(event: HudEvent) {
+                    callbacks.onHud(
+                        HudSnapshotData(
+                            connected = event.connected,
+                            muted = event.muted,
+                            callActive = event.callActive,
+                            phase = event.phase,
+                            micLevel = event.micLevel.toFloat(),
+                            userText = event.userText,
+                            assistantText = event.assistantText,
+                            statusText = event.statusText,
+                        ),
+                    )
+                }
+
+                override fun onCallActive(active: Boolean) {
+                    callbacks.onCallActive(active)
+                }
+            }
+            GoBridgeSessionHandle(Bridge.startSession(cfg, audio, listener))
+        }
+
+    internal fun awaitIdleForTest() {
+        runBlocking(serviceDispatcher) { }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -104,37 +245,84 @@ class NodeForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopNode()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                serviceScope.launch {
+                    teardownSessionLocked()
+                    _state.update { prev ->
+                        NodeRuntimeState(
+                            running = false,
+                            callActive = false,
+                            speakerphone = prev.speakerphone,
+                            statusText = "Stopped",
+                        )
+                    }
+                    synchronized(notificationLock) {
+                        lastNotificationSignature = null
+                    }
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
                 return START_NOT_STICKY
             }
             ACTION_PUSH_TO_TALK -> {
-                executor.execute { session?.triggerListen() }
+                promoteForeground(callActive = _state.value.callActive)
+                serviceScope.launch {
+                    ensureStarted()
+                    if (!hasRecordAudioPermission()) {
+                        _state.update { it.copy(error = "Microphone permission required") }
+                        updateNotification()
+                        return@launch
+                    }
+                    audioBridge?.prepareCallAudio(_state.value.speakerphone)
+                    session?.triggerListen()
+                }
                 return START_STICKY
             }
             ACTION_HANG_UP -> {
-                executor.execute { session?.stopListen() }
+                serviceScope.launch {
+                    session?.stopListen()
+                    audioBridge?.stopCallAudio()
+                }
                 return START_STICKY
             }
             ACTION_TOGGLE_MUTE -> {
-                executor.execute { session?.toggleMute() }
+                serviceScope.launch {
+                    session?.toggleMute()
+                }
+                return START_STICKY
+            }
+            ACTION_TOGGLE_SPEAKER -> {
+                val nextSpeaker = !_state.value.speakerphone
+                _state.update { it.copy(speakerphone = nextSpeaker) }
+                serviceScope.launch {
+                    audioBridge?.setSpeakerphonePreferred(nextSpeaker)
+                }
                 return START_STICKY
             }
             else -> {
                 promoteForeground(callActive = _state.value.callActive)
-                executor.execute { ensureStarted() }
+                serviceScope.launch { ensureStarted() }
                 return START_STICKY
             }
         }
     }
 
+    private fun hasRecordAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun configStore(): NodeConfigStore {
+        val override = cipherProviderOverride
+        return if (override != null) NodeConfigStore(this, override) else NodeConfigStore(this)
+    }
+
     private fun promoteForeground(callActive: Boolean) {
-        val notification = buildNotification(_state.value)
+        val snapshot = _state.value
+        val notification = synchronized(notificationLock) {
+            lastNotificationSignature = snapshot.notificationSignature()
+            buildNotification(snapshot)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED
-            val serviceType = if (callActive && hasMic) {
+            val serviceType = if (callActive && hasRecordAudioPermission() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
@@ -150,38 +338,64 @@ class NodeForegroundService : Service() {
     }
 
     private fun ensureStarted() {
-        if (session != null) return
-        val creds = NodeConfigStore(this).load()
+        val creds = configStore().load()
         if (creds == null) {
-            _state.value = NodeRuntimeState(running = false, statusText = "Not paired")
+            teardownSessionLocked()
+            _state.update { prev ->
+                NodeRuntimeState(
+                    running = false,
+                    speakerphone = prev.speakerphone,
+                    statusText = "Not paired",
+                )
+            }
             updateNotification()
             return
         }
-        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-        val bridge = if (hasMic) AndroidAudioBridge() else null
+
+        val hasMic = hasRecordAudioPermission()
+        if (session != null) {
+            val upgradedMic = hasMic && audioBridge == null
+            val credsChanged = activeCreds != creds
+            if (!upgradedMic && !credsChanged) {
+                return
+            }
+            teardownSessionLocked()
+        }
+
+        val currentSpeaker = _state.value.speakerphone
+        val bridge = if (hasMic) {
+            AndroidAudioBridge(applicationContext, speakerphonePreferredInitial = currentSpeaker)
+        } else {
+            null
+        }
         audioBridge = bridge
 
         val filesRoot = File(filesDir, "node-files").apply { mkdirs() }.absolutePath
-        val cfg = NodeConfig().apply {
-            name = creds.name
-            title = creds.title
-            revision = BuildConfig.VERSION_NAME
-            coreAddr = creds.coreAddr
-            key = creds.nodeKey
-            tlsPin = creds.tlsPin
-            this.filesRoot = filesRoot
+        val launchParams = SessionLaunchParams(
+            name = creds.name,
+            title = creds.title,
+            revision = BuildConfig.VERSION_NAME,
+            coreAddr = creds.coreAddr,
+            key = creds.nodeKey,
+            tlsPin = creds.tlsPin,
+            filesRoot = filesRoot,
+        )
+        _state.update { prev ->
+            NodeRuntimeState(
+                running = true,
+                speakerphone = prev.speakerphone,
+                statusText = "Connecting to ${creds.coreAddr}",
+            )
         }
-        _state.value = NodeRuntimeState(running = true, statusText = "Connecting to ${creds.coreAddr}")
         updateNotification()
 
         runCatching {
-            Bridge.startSession(
-                cfg,
+            sessionStarter(
+                launchParams,
                 bridge,
-                object : StatusListener {
-                    override fun onHud(event: HudEvent) {
-                        handleHud(event)
+                object : SessionCallbacks {
+                    override fun onHud(snap: HudSnapshotData) {
+                        handleHud(snap)
                     }
 
                     override fun onCallActive(active: Boolean) {
@@ -191,68 +405,85 @@ class NodeForegroundService : Service() {
             )
         }.onSuccess { started ->
             session = started
+            activeCreds = creds
         }.onFailure { err ->
             bridge?.close()
             audioBridge = null
+            activeCreds = null
             releaseLocks()
-            _state.value = NodeRuntimeState(
-                running = false,
-                error = err.message ?: err.javaClass.simpleName,
-                statusText = "Connection failed",
-            )
+            _state.update { prev ->
+                NodeRuntimeState(
+                    running = false,
+                    speakerphone = prev.speakerphone,
+                    error = err.message ?: err.javaClass.simpleName,
+                    statusText = "Connection failed",
+                )
+            }
             updateNotification()
         }
     }
 
-    private fun handleHud(snap: HudEvent) {
-        _state.value = _state.value.copy(
-            running = true,
-            connected = snap.connected,
-            muted = snap.muted,
-            callActive = snap.callActive,
-            phase = snap.phase.ifBlank { "idle" },
-            micLevel = snap.micLevel.toFloat(),
-            userText = snap.userText,
-            assistantText = snap.assistantText,
-            statusText = snap.statusText,
-            error = "",
-        )
+    private fun handleHud(snap: HudSnapshotData) {
+        _state.update { prev ->
+            prev.copy(
+                running = true,
+                connected = snap.connected,
+                muted = snap.muted,
+                callActive = snap.callActive,
+                phase = snap.phase.ifBlank { "idle" },
+                micLevel = snap.micLevel,
+                userText = snap.userText,
+                assistantText = snap.assistantText,
+                statusText = snap.statusText,
+                error = "",
+            )
+        }
         updateNotification()
     }
 
     private fun handleCallActive(active: Boolean) {
-        _state.value = _state.value.copy(
-            callActive = active,
-            phase = if (active) _state.value.phase else "idle",
-            micLevel = if (active) _state.value.micLevel else 0f,
-        )
+        _state.update { prev ->
+            prev.copy(
+                callActive = active,
+                phase = if (active) prev.phase else "idle",
+                micLevel = if (active) prev.micLevel else 0f,
+            )
+        }
         if (active) {
+            audioBridge?.prepareCallAudio(_state.value.speakerphone)
             acquireLocks()
             promoteForeground(callActive = true)
         } else {
-            audioBridge?.stopCapture()
-            audioBridge?.stopPlayback()
+            audioBridge?.stopCallAudio()
             releaseLocks()
             promoteForeground(callActive = false)
         }
-        updateNotification()
     }
 
-    private fun stopNode() {
+    private fun teardownSessionLocked() {
         val current = session
         session = null
+        activeCreds = null
         audioBridge?.close()
         audioBridge = null
-        executor.execute {
-            runCatching { current?.stop() }
-        }
         releaseLocks()
-        _state.value = NodeRuntimeState(running = false, callActive = false, statusText = "Stopped")
+        runCatching { current?.stop() }
     }
 
     override fun onDestroy() {
-        stopNode()
-        executor.shutdownNow()
+        val orphanSession = session
+        val orphanAudio = audioBridge
+        session = null
+        audioBridge = null
+        activeCreds = null
+        orphanAudio?.close()
+        releaseLocks()
+        serviceScope.cancel()
+        if (orphanSession != null) {
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching { orphanSession.stop() }
+            }
+        }
         super.onDestroy()
     }
 
@@ -262,7 +493,7 @@ class NodeForegroundService : Service() {
                 val pm = getSystemService(POWER_SERVICE) as? PowerManager
                 wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "duq:node")?.apply {
                     setReferenceCounted(false)
-                    acquire()
+                    acquire(CALL_WAKELOCK_TIMEOUT_MS)
                 }
             }
         }
@@ -291,20 +522,28 @@ class NodeForegroundService : Service() {
     }
 
     private fun ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val mgr = getSystemService(NotificationManager::class.java)
-            val ch = NotificationChannel(
-                CHANNEL_ID,
-                "Duq Node",
-                NotificationManager.IMPORTANCE_LOW,
-            )
-            mgr?.createNotificationChannel(ch)
-        }
+        val mgr = getSystemService(NotificationManager::class.java)
+        val ch = NotificationChannel(
+            CHANNEL_ID,
+            "Duq Node",
+            NotificationManager.IMPORTANCE_LOW,
+        )
+        mgr?.createNotificationChannel(ch)
     }
 
     private fun updateNotification() {
+        val snapshot = _state.value
+        val signature = snapshot.notificationSignature()
+        val notification = synchronized(notificationLock) {
+            if (signature == lastNotificationSignature) {
+                return
+            }
+            lastNotificationSignature = signature
+            buildNotification(snapshot)
+        }
         val mgr = getSystemService(NotificationManager::class.java)
-        mgr?.notify(NOTIFICATION_ID, buildNotification(_state.value))
+        mgr?.notify(NOTIFICATION_ID, notification)
+        onNotificationPostedForTest?.invoke()
     }
 
     private fun buildNotification(st: NodeRuntimeState): Notification {
@@ -351,6 +590,8 @@ class NodeForegroundService : Service() {
             .setContentText(summary)
             .setContentIntent(openIntent)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
         if (st.callActive) {
             builder.addAction(0, "Hang up", hangUpIntent)
             builder.addAction(0, if (st.muted) "Unmute" else "Mute", muteIntent)

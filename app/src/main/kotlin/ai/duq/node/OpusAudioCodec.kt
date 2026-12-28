@@ -3,6 +3,8 @@ package ai.duq.node
 import io.github.jaredmdobson.concentus.OpusApplication
 import io.github.jaredmdobson.concentus.OpusDecoder
 import io.github.jaredmdobson.concentus.OpusEncoder
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class OpusAudioCodec {
     companion object {
@@ -20,34 +22,48 @@ class OpusAudioCodec {
     private val encoder = OpusEncoder(SAMPLE_RATE, CHANNELS, OpusApplication.OPUS_APPLICATION_VOIP).apply {
         bitrate = BITRATE
     }
+    private val encodeShorts = ShortArray(FRAME_SAMPLES)
+    private val encodeOutBuf = ByteArray(MAX_PACKET_BYTES)
+
     private val decoder = OpusDecoder(SAMPLE_RATE, CHANNELS)
+    private val decodeShorts = ShortArray(FRAME_SAMPLES)
 
     fun encode(pcm: ByteArray): ByteArray {
         require(pcm.size == FRAME_BYTES) { "expected $FRAME_BYTES PCM bytes, got ${pcm.size}" }
-        val shorts = ShortArray(FRAME_SAMPLES)
-        for (i in 0 until FRAME_SAMPLES) {
-            val lo = pcm[i * 2].toInt() and 0xFF
-            val hi = pcm[i * 2 + 1].toInt() shl 8
-            shorts[i] = (hi or lo).toShort()
+        return synchronized(encoderLock) {
+            ByteBuffer.wrap(pcm)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .asShortBuffer()
+                .get(encodeShorts, 0, FRAME_SAMPLES)
+            val encodedLen = encoder.encode(
+                encodeShorts,
+                0,
+                FRAME_SAMPLES,
+                encodeOutBuf,
+                0,
+                encodeOutBuf.size,
+            )
+            encodeOutBuf.copyOf(encodedLen)
         }
-        val out = ByteArray(MAX_PACKET_BYTES)
-        val encodedLen = synchronized(encoderLock) {
-            encoder.encode(shorts, 0, FRAME_SAMPLES, out, 0, out.size)
-        }
-        return out.copyOf(encodedLen)
     }
 
     fun decode(opus: ByteArray): ByteArray {
-        val shorts = ShortArray(FRAME_SAMPLES)
-        val decodedSamples = synchronized(decoderLock) {
-            decoder.decode(opus, 0, opus.size, shorts, 0, FRAME_SAMPLES, false)
+        return synchronized(decoderLock) {
+            val decodedSamples = decoder.decode(
+                opus,
+                0,
+                opus.size,
+                decodeShorts,
+                0,
+                FRAME_SAMPLES,
+                false,
+            )
+            val out = ByteArray(decodedSamples * 2)
+            ByteBuffer.wrap(out)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .asShortBuffer()
+                .put(decodeShorts, 0, decodedSamples)
+            out
         }
-        val out = ByteArray(decodedSamples * 2)
-        for (i in 0 until decodedSamples) {
-            val v = shorts[i].toInt()
-            out[i * 2] = (v and 0xFF).toByte()
-            out[i * 2 + 1] = ((v ushr 8) and 0xFF).toByte()
-        }
-        return out
     }
 }

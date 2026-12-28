@@ -79,6 +79,7 @@ abstract class BuildGoBridgeAarTask : DefaultTask() {
             workingDir(bridgeDir.get().asFile)
             environment("PATH", fullPath)
             environment("ANDROID_HOME", sdkPath)
+            environment("CGO_LDFLAGS", "-Wl,-z,max-page-size=16384")
             commandLine(
                 gomobileExe.absolutePath,
                 "bind",

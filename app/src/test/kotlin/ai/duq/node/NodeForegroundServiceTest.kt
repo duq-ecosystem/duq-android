@@ -1,0 +1,189 @@
+package ai.duq.node
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationManager
+import android.content.Intent
+import android.media.AudioManager
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class NodeForegroundServiceTest {
+    private val plainCipher = object : NodeConfigStore.CipherProvider {
+        override fun encrypt(plain: ByteArray): ByteArray = plain
+        override fun decrypt(ciphertext: ByteArray): ByteArray = ciphertext
+    }
+
+    @Before
+    fun setUp() {
+        NodeForegroundService.resetStateForTests()
+    }
+
+    @After
+    fun tearDown() {
+        NodeForegroundService.resetStateForTests()
+    }
+
+    @Test
+    fun notificationSignatureIgnoresMicLevelAndTranscriptDeltas() {
+        val base = NodeRuntimeState(
+            running = true,
+            connected = true,
+            callActive = true,
+            phase = "listening",
+            micLevel = 0.05f,
+            userText = "Привет",
+            assistantText = "",
+        )
+        val nextFrame = base.copy(
+            micLevel = 0.42f,
+            userText = "Привет, Дак!",
+            assistantText = "Слушаю тебя",
+            speakerphone = false,
+        )
+        assertEquals(base.notificationSignature(), nextFrame.notificationSignature())
+
+        val phaseChanged = nextFrame.copy(phase = "thinking")
+        assertFalse(base.notificationSignature() == phaseChanged.notificationSignature())
+    }
+
+    @Test
+    fun serviceUpgradesSessionWhenRecordAudioGrantedAndDeduplicatesHudNotifications() {
+        val app = RuntimeEnvironment.getApplication()
+        val shadowApp = shadowOf(app)
+        shadowApp.denyPermissions(Manifest.permission.RECORD_AUDIO)
+
+        NodeConfigStore(app, plainCipher).save(
+            NodeCredentials(
+                id = "node-1",
+                name = "pixel-9",
+                title = "Pixel 9",
+                coreAddr = "duq.example.com:9090",
+                nodeKey = "a".repeat(64),
+                tlsPin = "sha256/pin",
+                clientOrigin = "https://duq.example.com",
+            ),
+        )
+
+        class FakeHandle : NodeSessionHandle {
+            var triggerCount = 0
+            var stopCount = 0
+            var muted = false
+            override fun triggerListen() {
+                triggerCount++
+            }
+            override fun stopListen() {}
+            override fun toggleMute(): Boolean {
+                muted = !muted
+                return muted
+            }
+            override fun stop() {
+                stopCount++
+            }
+        }
+
+        val startedAudios = CopyOnWriteArrayList<AndroidAudioBridge?>()
+        val startedHandles = CopyOnWriteArrayList<FakeHandle>()
+        var latestCallbacks: SessionCallbacks? = null
+        val notifyCounter = AtomicInteger(0)
+
+        val controller = Robolectric.buildService(NodeForegroundService::class.java).create()
+        val service = controller.get()
+        service.cipherProviderOverride = plainCipher
+        service.onNotificationPostedForTest = { notifyCounter.incrementAndGet() }
+        service.sessionStarter = { _: SessionLaunchParams, audio: AndroidAudioBridge?, cb: SessionCallbacks ->
+            startedAudios.add(audio)
+            latestCallbacks = cb
+            FakeHandle().also { startedHandles.add(it) }
+        }
+
+        // 1. First start WITHOUT RECORD_AUDIO -> session starts with audio == null
+        service.onStartCommand(Intent(app, NodeForegroundService::class.java).apply {
+            action = NodeForegroundService.ACTION_START
+        }, 0, 1)
+        service.awaitIdleForTest()
+
+        assertEquals(1, startedAudios.size)
+        assertNull("Without RECORD_AUDIO, initial session has null audioBridge", startedAudios[0])
+
+        // 2. User grants RECORD_AUDIO and triggers Call Duq -> session MUST restart with AndroidAudioBridge and triggerListen!
+        shadowApp.grantPermissions(Manifest.permission.RECORD_AUDIO)
+        service.onStartCommand(Intent(app, NodeForegroundService::class.java).apply {
+            action = NodeForegroundService.ACTION_PUSH_TO_TALK
+        }, 0, 2)
+        service.awaitIdleForTest()
+
+        assertEquals("Old mic-less session must be stopped", 1, startedHandles[0].stopCount)
+        assertEquals("Service must create upgraded session with audio", 2, startedAudios.size)
+        assertNotNull("Upgraded session must attach AndroidAudioBridge", startedAudios[1])
+        assertEquals("Call Duq must trigger listen on upgraded session", 1, startedHandles[1].triggerCount)
+
+        // 3. Simulate active call + 40 rapid micLevel / subtitle HUD updates -> notification must NOT spam 40 times
+        val listener = requireNotNull(latestCallbacks)
+        listener.onCallActive(true)
+        val audioManager = app.getSystemService(AudioManager::class.java)
+        assertEquals(AudioManager.MODE_IN_COMMUNICATION, audioManager.mode)
+
+        val beforeBurst = notifyCounter.get()
+        for (i in 1..40) {
+            listener.onHud(
+                HudSnapshotData(
+                    connected = true,
+                    callActive = true,
+                    phase = "listening",
+                    muted = false,
+                    micLevel = (i % 10) * 0.05f,
+                    userText = "word $i",
+                    assistantText = "reply $i",
+                ),
+            )
+        }
+        val afterListeningBurst = notifyCounter.get()
+        assertEquals(
+            "40 HUD frames in same 'listening' phase must post at most 1 notification update",
+            1,
+            afterListeningBurst - beforeBurst,
+        )
+
+        // Verify Notification has FLAG_ONLY_ALERT_ONCE
+        val nm = app.getSystemService(NotificationManager::class.java)
+        val activeNotif = shadowOf(nm).allNotifications.last()
+        assertTrue((activeNotif.flags and Notification.FLAG_ONLY_ALERT_ONCE) != 0)
+
+        // 4. Hang up -> restores MODE_NORMAL
+        listener.onCallActive(false)
+        assertEquals(AudioManager.MODE_NORMAL, audioManager.mode)
+
+        // 5. Stop service
+        service.onStartCommand(Intent(app, NodeForegroundService::class.java).apply {
+            action = NodeForegroundService.ACTION_STOP
+        }, 0, 3)
+        service.awaitIdleForTest()
+        assertFalse(NodeForegroundService.state.value.running)
+        controller.destroy()
+    }
+
+    @Test
+    fun normalizeMicMeterScalesSpeechAndZeroesWhenIdleOrMuted() {
+        assertEquals(0f, normalizeMicMeter(0.2f, callActive = false, muted = false), 0.001f)
+        assertEquals(0f, normalizeMicMeter(0.2f, callActive = true, muted = true), 0.001f)
+        assertTrue(normalizeMicMeter(0.12f, callActive = true, muted = false) > 0.3f)
+        assertEquals(1f, normalizeMicMeter(0.9f, callActive = true, muted = false), 0.001f)
+    }
+}

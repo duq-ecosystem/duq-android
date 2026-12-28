@@ -7,7 +7,6 @@ import android.util.Base64
 import org.json.JSONObject
 import java.io.File
 import java.security.KeyStore
-import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -36,12 +35,13 @@ class NodeConfigStore(
         get() = File(context.filesDir, "duq-node.json")
 
     fun save(creds: NodeCredentials) {
+        val sealedKey = cipherProvider.encrypt(creds.nodeKey.toByteArray(Charsets.UTF_8))
         val obj = JSONObject()
             .put("id", creds.id)
             .put("name", creds.name)
             .put("title", creds.title)
             .put("coreAddr", creds.coreAddr)
-            .put("nodeKeyEnc", Base64.encodeToString(cipherProvider.encrypt(creds.nodeKey.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP))
+            .put("nodeKeyEnc", Base64.encodeToString(sealedKey, Base64.NO_WRAP))
             .put("tlsPin", creds.tlsPin)
             .put("clientOrigin", creds.clientOrigin)
         val tmp = File(context.filesDir, "duq-node.json.tmp")
@@ -81,64 +81,74 @@ class NodeConfigStore(
     }
 }
 
-class AndroidKeystoreCipherProvider : NodeConfigStore.CipherProvider {
+class AndroidKeystoreCipherProvider(
+    private val keyProvider: () -> SecretKey = ::loadOrCreateAndroidKeyStoreKey,
+) : NodeConfigStore.CipherProvider {
     companion object {
         private const val KEY_ALIAS = "duq_node_key_v1"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
-        private const val IV_LEN = 12
+        private const val FORMAT_VERSION: Byte = 1
+        private const val HEADER_BYTES = 2
+        private const val MIN_IV_LEN = 12
+        private const val MAX_IV_LEN = 16
         private const val TAG_BITS = 128
+        private const val TAG_BYTES = TAG_BITS / 8
+
+        private fun loadOrCreateAndroidKeyStoreKey(): SecretKey =
+            try {
+                val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                (ks.getKey(KEY_ALIAS, null) as? SecretKey) ?: run {
+                    val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+                    gen.init(
+                        KeyGenParameterSpec.Builder(
+                            KEY_ALIAS,
+                            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                        )
+                            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                            .setKeySize(256)
+                            .build(),
+                    )
+                    gen.generateKey()
+                }
+            } catch (err: Exception) {
+                throw IllegalStateException("AndroidKeyStore key unavailable", err)
+            }
     }
 
     override fun encrypt(plain: ByteArray): ByteArray {
-        val key = getOrCreateKey() ?: return xorFallback(plain)
+        val key = keyProvider()
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key)
-        val iv = cipher.iv
+        val iv = cipher.iv ?: throw IllegalStateException("AES-GCM cipher missing IV")
+        check(iv.size in MIN_IV_LEN..MAX_IV_LEN) { "unexpected AES-GCM IV length: ${iv.size}" }
         val sealed = cipher.doFinal(plain)
-        return ByteArray(1 + iv.size + sealed.size).apply {
-            this[0] = 1
-            System.arraycopy(iv, 0, this, 1, iv.size)
-            System.arraycopy(sealed, 0, this, 1 + iv.size, sealed.size)
+        return ByteArray(HEADER_BYTES + iv.size + sealed.size).apply {
+            this[0] = FORMAT_VERSION
+            this[1] = iv.size.toByte()
+            System.arraycopy(iv, 0, this, HEADER_BYTES, iv.size)
+            System.arraycopy(sealed, 0, this, HEADER_BYTES + iv.size, sealed.size)
         }
     }
 
     override fun decrypt(ciphertext: ByteArray): ByteArray {
-        if (ciphertext.isEmpty()) return ByteArray(0)
-        if (ciphertext[0].toInt() == 0) {
-            return ciphertext.copyOfRange(1, ciphertext.size)
+        require(ciphertext.size >= HEADER_BYTES + MIN_IV_LEN + TAG_BYTES) {
+            "ciphertext truncated (${ciphertext.size} bytes)"
         }
-        val key = getOrCreateKey() ?: throw IllegalStateException("AndroidKeyStore key unavailable")
-        val iv = ciphertext.copyOfRange(1, 1 + IV_LEN)
-        val sealed = ciphertext.copyOfRange(1 + IV_LEN, ciphertext.size)
+        val version = ciphertext[0].toInt() and 0xFF
+        require(version == FORMAT_VERSION.toInt()) {
+            "unsupported ciphertext version: $version"
+        }
+        val ivLen = ciphertext[1].toInt() and 0xFF
+        require(ivLen in MIN_IV_LEN..MAX_IV_LEN && ciphertext.size >= HEADER_BYTES + ivLen + TAG_BYTES) {
+            "invalid ciphertext IV length: $ivLen"
+        }
+        val key = keyProvider()
+        val iv = ciphertext.copyOfRange(HEADER_BYTES, HEADER_BYTES + ivLen)
+        val sealed = ciphertext.copyOfRange(HEADER_BYTES + ivLen, ciphertext.size)
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
         return cipher.doFinal(sealed)
-    }
-
-    private fun getOrCreateKey(): SecretKey? =
-        runCatching {
-            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            (ks.getKey(KEY_ALIAS, null) as? SecretKey) ?: run {
-                val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-                gen.init(
-                    KeyGenParameterSpec.Builder(
-                        KEY_ALIAS,
-                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-                    )
-                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                        .setKeySize(256)
-                        .build(),
-                )
-                gen.generateKey()
-            }
-        }.getOrNull()
-
-    private fun xorFallback(plain: ByteArray): ByteArray {
-        val out = ByteArray(1 + plain.size)
-        out[0] = 0
-        System.arraycopy(plain, 0, out, 1, plain.size)
-        return out
     }
 }
