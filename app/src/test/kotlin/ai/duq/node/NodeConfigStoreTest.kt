@@ -62,11 +62,18 @@ class NodeConfigStoreTest {
         val enc1 = provider.encrypt(plain)
         val enc2 = provider.encrypt(plain)
 
-        assertEquals(1, enc1[0].toInt())
+        assertEquals(2, enc1[0].toInt())
         assertEquals(12, enc1[1].toInt())
         assertEquals(2 + 12 + plain.size + 16, enc1.size)
         assertFalse("AES-GCM must generate a fresh IV per encryption", enc1.contentEquals(enc2))
         assertArrayEquals(plain, provider.decrypt(enc1))
+
+        // Legacy v1 ciphertext from pre-hardening installed APKs ([1, iv(12), ct+tag]) decrypts seamlessly
+        val legacyV1 = ByteArray(1 + 12 + plain.size + 16).apply {
+            this[0] = 1
+            System.arraycopy(enc1, 2, this, 1, enc1.size - 2)
+        }
+        assertArrayEquals(plain, provider.decrypt(legacyV1))
 
         // Empty ciphertext
         assertThrows(IllegalArgumentException::class.java) {
@@ -78,16 +85,19 @@ class NodeConfigStoreTest {
         }
         // Unknown version
         assertThrows(IllegalArgumentException::class.java) {
-            provider.decrypt(enc1.copyOf().apply { this[0] = 2 })
+            provider.decrypt(enc1.copyOf().apply { this[0] = 3 })
         }
-        // Invalid IV length
+        // Invalid IV length on v2
         assertThrows(IllegalArgumentException::class.java) {
             provider.decrypt(enc1.copyOf().apply { this[1] = 8 })
         }
-        // Truncated ciphertext shorter than header + IV + 128-bit tag
+        // Truncated v1 and v2 ciphertexts shorter than header + IV + 128-bit tag
+        assertThrows(IllegalArgumentException::class.java) {
+            provider.decrypt(ByteArray(1 + 12 + 15).apply { this[0] = 1 })
+        }
         assertThrows(IllegalArgumentException::class.java) {
             provider.decrypt(ByteArray(2 + 12 + 15).apply {
-                this[0] = 1
+                this[0] = 2
                 this[1] = 12
             })
         }

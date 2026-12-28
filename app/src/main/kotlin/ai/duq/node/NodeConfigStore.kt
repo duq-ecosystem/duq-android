@@ -88,8 +88,11 @@ class AndroidKeystoreCipherProvider(
         private const val KEY_ALIAS = "duq_node_key_v1"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
-        private const val FORMAT_VERSION: Byte = 1
-        private const val HEADER_BYTES = 2
+        private const val LEGACY_FORMAT_VERSION_V1: Byte = 1
+        private const val LEGACY_V1_HEADER_BYTES = 1
+        private const val LEGACY_V1_IV_LEN = 12
+        private const val FORMAT_VERSION_V2: Byte = 2
+        private const val V2_HEADER_BYTES = 2
         private const val MIN_IV_LEN = 12
         private const val MAX_IV_LEN = 16
         private const val TAG_BITS = 128
@@ -124,29 +127,42 @@ class AndroidKeystoreCipherProvider(
         val iv = cipher.iv ?: throw IllegalStateException("AES-GCM cipher missing IV")
         check(iv.size in MIN_IV_LEN..MAX_IV_LEN) { "unexpected AES-GCM IV length: ${iv.size}" }
         val sealed = cipher.doFinal(plain)
-        return ByteArray(HEADER_BYTES + iv.size + sealed.size).apply {
-            this[0] = FORMAT_VERSION
+        return ByteArray(V2_HEADER_BYTES + iv.size + sealed.size).apply {
+            this[0] = FORMAT_VERSION_V2
             this[1] = iv.size.toByte()
-            System.arraycopy(iv, 0, this, HEADER_BYTES, iv.size)
-            System.arraycopy(sealed, 0, this, HEADER_BYTES + iv.size, sealed.size)
+            System.arraycopy(iv, 0, this, V2_HEADER_BYTES, iv.size)
+            System.arraycopy(sealed, 0, this, V2_HEADER_BYTES + iv.size, sealed.size)
         }
     }
 
     override fun decrypt(ciphertext: ByteArray): ByteArray {
-        require(ciphertext.size >= HEADER_BYTES + MIN_IV_LEN + TAG_BYTES) {
-            "ciphertext truncated (${ciphertext.size} bytes)"
-        }
+        require(ciphertext.isNotEmpty()) { "ciphertext is empty" }
         val version = ciphertext[0].toInt() and 0xFF
-        require(version == FORMAT_VERSION.toInt()) {
-            "unsupported ciphertext version: $version"
-        }
-        val ivLen = ciphertext[1].toInt() and 0xFF
-        require(ivLen in MIN_IV_LEN..MAX_IV_LEN && ciphertext.size >= HEADER_BYTES + ivLen + TAG_BYTES) {
-            "invalid ciphertext IV length: $ivLen"
+        val headerBytes: Int
+        val ivLen: Int
+        when (version) {
+            LEGACY_FORMAT_VERSION_V1.toInt() -> {
+                headerBytes = LEGACY_V1_HEADER_BYTES
+                ivLen = LEGACY_V1_IV_LEN
+                require(ciphertext.size >= headerBytes + ivLen + TAG_BYTES) {
+                    "v1 ciphertext truncated (${ciphertext.size} bytes)"
+                }
+            }
+            FORMAT_VERSION_V2.toInt() -> {
+                require(ciphertext.size >= V2_HEADER_BYTES + MIN_IV_LEN + TAG_BYTES) {
+                    "v2 ciphertext truncated (${ciphertext.size} bytes)"
+                }
+                headerBytes = V2_HEADER_BYTES
+                ivLen = ciphertext[1].toInt() and 0xFF
+                require(ivLen in MIN_IV_LEN..MAX_IV_LEN && ciphertext.size >= headerBytes + ivLen + TAG_BYTES) {
+                    "invalid ciphertext IV length: $ivLen"
+                }
+            }
+            else -> throw IllegalArgumentException("unsupported ciphertext version: $version")
         }
         val key = keyProvider()
-        val iv = ciphertext.copyOfRange(HEADER_BYTES, HEADER_BYTES + ivLen)
-        val sealed = ciphertext.copyOfRange(HEADER_BYTES + ivLen, ciphertext.size)
+        val iv = ciphertext.copyOfRange(headerBytes, headerBytes + ivLen)
+        val sealed = ciphertext.copyOfRange(headerBytes + ivLen, ciphertext.size)
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
         return cipher.doFinal(sealed)
