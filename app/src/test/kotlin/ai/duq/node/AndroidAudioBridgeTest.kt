@@ -110,7 +110,7 @@ class AndroidAudioBridgeTest {
         assertFalse(bridge.isCallAudioPrepared())
         assertEquals(AudioManager.MODE_NORMAL, audioManager.mode)
         assertThrows(EOFException::class.java) {
-            bridge.readPCM(ByteArray(OpusAudioCodec.FRAME_BYTES))
+            bridge.readPCM(OpusAudioCodec.FRAME_BYTES.toLong())
         }
         // writePCM after close is a safe no-op
         bridge.writePCM(ByteArray(OpusAudioCodec.FRAME_BYTES))

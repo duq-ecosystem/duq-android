@@ -138,29 +138,37 @@ class AndroidKeystoreCipherProvider(
     override fun decrypt(ciphertext: ByteArray): ByteArray {
         require(ciphertext.isNotEmpty()) { "ciphertext is empty" }
         val version = ciphertext[0].toInt() and 0xFF
-        val headerBytes: Int
-        val ivLen: Int
-        when (version) {
+        val key = keyProvider()
+        return when (version) {
             LEGACY_FORMAT_VERSION_V1.toInt() -> {
-                headerBytes = LEGACY_V1_HEADER_BYTES
-                ivLen = LEGACY_V1_IV_LEN
-                require(ciphertext.size >= headerBytes + ivLen + TAG_BYTES) {
+                require(ciphertext.size >= LEGACY_V1_HEADER_BYTES + LEGACY_V1_IV_LEN + TAG_BYTES) {
                     "v1 ciphertext truncated (${ciphertext.size} bytes)"
                 }
+                val secondByte = ciphertext[1].toInt() and 0xFF
+                if (secondByte in MIN_IV_LEN..MAX_IV_LEN && ciphertext.size >= V2_HEADER_BYTES + secondByte + TAG_BYTES) {
+                    try {
+                        return decryptSlice(key, ciphertext, V2_HEADER_BYTES, secondByte)
+                    } catch (_: Exception) {
+                        // Fall through to 1-byte header legacy v1 layout.
+                    }
+                }
+                decryptSlice(key, ciphertext, LEGACY_V1_HEADER_BYTES, LEGACY_V1_IV_LEN)
             }
             FORMAT_VERSION_V2.toInt() -> {
                 require(ciphertext.size >= V2_HEADER_BYTES + MIN_IV_LEN + TAG_BYTES) {
                     "v2 ciphertext truncated (${ciphertext.size} bytes)"
                 }
-                headerBytes = V2_HEADER_BYTES
-                ivLen = ciphertext[1].toInt() and 0xFF
-                require(ivLen in MIN_IV_LEN..MAX_IV_LEN && ciphertext.size >= headerBytes + ivLen + TAG_BYTES) {
+                val ivLen = ciphertext[1].toInt() and 0xFF
+                require(ivLen in MIN_IV_LEN..MAX_IV_LEN && ciphertext.size >= V2_HEADER_BYTES + ivLen + TAG_BYTES) {
                     "invalid ciphertext IV length: $ivLen"
                 }
+                decryptSlice(key, ciphertext, V2_HEADER_BYTES, ivLen)
             }
             else -> throw IllegalArgumentException("unsupported ciphertext version: $version")
         }
-        val key = keyProvider()
+    }
+
+    private fun decryptSlice(key: SecretKey, ciphertext: ByteArray, headerBytes: Int, ivLen: Int): ByteArray {
         val iv = ciphertext.copyOfRange(headerBytes, headerBytes + ivLen)
         val sealed = ciphertext.copyOfRange(headerBytes + ivLen, ciphertext.size)
         val cipher = Cipher.getInstance(TRANSFORMATION)

@@ -73,8 +73,9 @@ type HudEvent struct {
 }
 
 // AudioBridge connects Android AudioRecord/AudioTrack and Opus framing to pkg/node.
+// ReadPCM returns captured PCM bytes as a return slice because gobind does not copy mutated input slices back to Go.
 type AudioBridge interface {
-	ReadPCM(buf []byte) (int, error)
+	ReadPCM(maxBytes int) ([]byte, error)
 	StopCapture() error
 	WritePCM(pcm []byte) error
 	FlushPlayback() error
@@ -348,19 +349,28 @@ type pcmReader struct {
 	ctx       context.Context
 	bridge    AudioBridge
 	stopAfter func() bool
+	pending   []byte
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
 }
 
 func (p *pcmReader) Read(buf []byte) (int, error) {
+	if len(buf) == 0 {
+		return 0, nil
+	}
 	if err := p.ctx.Err(); err != nil {
 		return 0, err
 	}
 	if p.closed.Load() {
 		return 0, io.EOF
 	}
-	n, err := p.bridge.ReadPCM(buf)
+	if len(p.pending) > 0 {
+		n := copy(buf, p.pending)
+		p.pending = p.pending[n:]
+		return n, nil
+	}
+	chunk, err := p.bridge.ReadPCM(len(buf))
 	if ctxErr := p.ctx.Err(); ctxErr != nil {
 		return 0, ctxErr
 	}
@@ -373,8 +383,12 @@ func (p *pcmReader) Read(buf []byte) (int, error) {
 		}
 		return 0, err
 	}
-	if n <= 0 {
+	if len(chunk) == 0 {
 		return 0, io.EOF
+	}
+	n := copy(buf, chunk)
+	if n < len(chunk) {
+		p.pending = append(p.pending[:0], chunk[n:]...)
 	}
 	return n, nil
 }

@@ -256,8 +256,10 @@ class AndroidAudioBridge(
         }
     }
 
-    override fun readPCM(buf: ByteArray): Long {
+    override fun readPCM(maxBytes: Long): ByteArray {
         if (closed.get()) throw EOFException("audio bridge closed")
+        val target = maxBytes.coerceIn(2L, (OpusAudioCodec.FRAME_BYTES * 8).toLong()).toInt()
+        val buf = ByteArray(target)
         val rec = try {
             ensureRecorder()
         } catch (e: IllegalStateException) {
@@ -279,7 +281,7 @@ class AndroidAudioBridge(
             }
             offset += n
         }
-        return offset.toLong()
+        return buf
     }
 
     override fun stopCapture() {

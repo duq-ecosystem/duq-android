@@ -89,25 +89,25 @@ func TestBridgeLoggerWritesInfoAndRedactsSecrets(t *testing.T) {
 }
 
 type fakeAudioBridge struct {
-	readFn      func(buf []byte) (int, error)
+	readFn      func(maxBytes int) ([]byte, error)
 	stopCapCh   chan struct{}
 	stopCapOnce sync.Once
 	stopCapCnt  atomic.Int32
 }
 
-func newFakeAudioBridge(readFn func(buf []byte) (int, error)) *fakeAudioBridge {
+func newFakeAudioBridge(readFn func(maxBytes int) ([]byte, error)) *fakeAudioBridge {
 	return &fakeAudioBridge{
 		readFn:    readFn,
 		stopCapCh: make(chan struct{}),
 	}
 }
 
-func (f *fakeAudioBridge) ReadPCM(buf []byte) (int, error) {
+func (f *fakeAudioBridge) ReadPCM(maxBytes int) ([]byte, error) {
 	if f.readFn != nil {
-		return f.readFn(buf)
+		return f.readFn(maxBytes)
 	}
 	<-f.stopCapCh
-	return 0, errors.New("java.io.EOFException: capture stopped")
+	return nil, errors.New("java.io.EOFException: capture stopped")
 }
 
 func (f *fakeAudioBridge) StopCapture() error {
@@ -172,8 +172,8 @@ func TestPcmReaderContextCancelUnblocksReadAndCloseIsIdempotent(t *testing.T) {
 func TestPcmReaderMapsJniEofAndZeroReadToIoEOF(t *testing.T) {
 	t.Parallel()
 
-	jniBridge := newFakeAudioBridge(func([]byte) (int, error) {
-		return 0, errors.New("java.io.EOFException: capture stopped (-3)")
+	jniBridge := newFakeAudioBridge(func(int) ([]byte, error) {
+		return nil, errors.New("java.io.EOFException: capture stopped (-3)")
 	})
 	r1, err := (bridgeRecorder{bridge: jniBridge}).Capture(context.Background())
 	if err != nil {
@@ -185,8 +185,8 @@ func TestPcmReaderMapsJniEofAndZeroReadToIoEOF(t *testing.T) {
 		t.Fatalf("Read(JNI EOFException) = %v, want io.EOF", err)
 	}
 
-	zeroBridge := newFakeAudioBridge(func([]byte) (int, error) {
-		return 0, nil
+	zeroBridge := newFakeAudioBridge(func(int) ([]byte, error) {
+		return nil, nil
 	})
 	r2, err := (bridgeRecorder{bridge: zeroBridge}).Capture(context.Background())
 	if err != nil {
@@ -195,7 +195,27 @@ func TestPcmReaderMapsJniEofAndZeroReadToIoEOF(t *testing.T) {
 	defer func() { _ = r2.Close() }()
 
 	if _, err := r2.Read(make([]byte, 640)); !errors.Is(err, io.EOF) {
-		t.Fatalf("Read(0, nil) = %v, want io.EOF", err)
+		t.Fatalf("Read(empty, nil) = %v, want io.EOF", err)
+	}
+
+	want := bytes.Repeat([]byte{0x34, 0x12}, 320)
+	pcmBridge := newFakeAudioBridge(func(maxBytes int) ([]byte, error) {
+		if maxBytes != 640 {
+			return nil, fmt.Errorf("unexpected maxBytes %d", maxBytes)
+		}
+		return append([]byte(nil), want...), nil
+	})
+	r3, err := (bridgeRecorder{bridge: pcmBridge}).Capture(context.Background())
+	if err != nil {
+		t.Fatalf("Capture() = %v", err)
+	}
+	defer func() { _ = r3.Close() }()
+	got := make([]byte, 640)
+	if _, err := io.ReadFull(r3, got); err != nil {
+		t.Fatalf("io.ReadFull() = %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("ReadFull returned zeroed/mismatched PCM buffer")
 	}
 }
 

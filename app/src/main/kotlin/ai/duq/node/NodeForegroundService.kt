@@ -264,7 +264,7 @@ class NodeForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_PUSH_TO_TALK -> {
-                promoteForeground(callActive = _state.value.callActive)
+                promoteForeground(callActive = hasRecordAudioPermission())
                 serviceScope.launch {
                     ensureStarted()
                     if (!hasRecordAudioPermission()) {
