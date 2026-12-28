@@ -7,7 +7,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
+import java.security.DigestInputStream
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 data class ReleaseManifest(
     val versionCode: Int,
@@ -17,26 +19,44 @@ data class ReleaseManifest(
 )
 
 class ApkUpdater(
-    private val http: OkHttpClient = OkHttpClient(),
+    private val http: OkHttpClient = defaultHttpClient(),
     private val manifestUrl: String = DEFAULT_MANIFEST_URL,
 ) {
     companion object {
         const val DEFAULT_MANIFEST_URL =
             "https://github.com/duq-ecosystem/duq-android/releases/download/edge/version.json"
 
-        fun sha256Hex(file: File): String {
-            val digest = MessageDigest.getInstance("SHA-256")
-            file.inputStream().use { input ->
-                val buf = ByteArray(8192)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    digest.update(buf, 0, n)
-                }
+        private val SHA256_REGEX = Regex("^[0-9a-f]{64}$")
+
+        private fun defaultHttpClient(): OkHttpClient =
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .callTimeout(120, TimeUnit.SECONDS)
+                .build()
+
+        private fun validateManifest(manifest: ReleaseManifest): ReleaseManifest {
+            if (manifest.versionCode <= 0) {
+                error("invalid release manifest: versionCode=${manifest.versionCode}")
             }
-            return digest.digest().joinToString("") { "%02x".format(it) }
+            if (manifest.versionName.isBlank()) {
+                error("invalid release manifest: empty versionName")
+            }
+            if (!SHA256_REGEX.matches(manifest.sha256)) {
+                error("invalid release manifest: malformed sha256")
+            }
+            if (manifest.apkUrl.isBlank()) {
+                error("invalid release manifest: empty apkUrl")
+            }
+            return manifest
         }
     }
+
+    internal val connectTimeoutMillis: Int
+        get() = http.connectTimeoutMillis
+
+    internal val readTimeoutMillis: Int
+        get() = http.readTimeoutMillis
 
     fun fetchManifest(): ReleaseManifest {
         val req = Request.Builder().url(manifestUrl).get().build()
@@ -46,32 +66,52 @@ class ApkUpdater(
             }
             val body = resp.body.string()
             val obj = JSONObject(body)
-            return ReleaseManifest(
-                versionCode = obj.getInt("versionCode"),
-                versionName = obj.getString("versionName"),
-                sha256 = obj.getString("sha256").lowercase(),
-                apkUrl = obj.getString("apkUrl"),
+            return validateManifest(
+                ReleaseManifest(
+                    versionCode = obj.optInt("versionCode", 0),
+                    versionName = obj.optString("versionName", "").trim(),
+                    sha256 = obj.optString("sha256", "").trim().lowercase(),
+                    apkUrl = obj.optString("apkUrl", "").trim(),
+                ),
             )
         }
     }
 
     fun downloadAndVerify(cacheDir: File, manifest: ReleaseManifest): File {
+        val expectedHash = manifest.sha256.trim().lowercase()
+        if (!SHA256_REGEX.matches(expectedHash) || manifest.apkUrl.isBlank()) {
+            error("invalid release manifest for download")
+        }
         val dir = File(cacheDir, "updates").apply { mkdirs() }
         val target = File(dir, "duq-node.apk")
         val tmp = File(dir, "duq-node.apk.tmp")
-        val req = Request.Builder().url(manifest.apkUrl).get().build()
-        http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                error("APK download failed: HTTP ${resp.code}")
+        val digest = MessageDigest.getInstance("SHA-256")
+        try {
+            val req = Request.Builder().url(manifest.apkUrl).get().build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    error("APK download failed: HTTP ${resp.code}")
+                }
+                DigestInputStream(resp.body.byteStream(), digest).use { hashedIn ->
+                    tmp.outputStream().use { out ->
+                        val buf = ByteArray(8192)
+                        while (true) {
+                            val n = hashedIn.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
+                    }
+                }
             }
-            tmp.outputStream().use { out ->
-                resp.body.byteStream().copyTo(out)
-            }
-        }
-        val gotHash = sha256Hex(tmp)
-        if (!gotHash.equals(manifest.sha256, ignoreCase = true)) {
+        } catch (err: Exception) {
             tmp.delete()
-            error("APK SHA-256 mismatch: got $gotHash, want ${manifest.sha256}")
+            throw err
+        }
+
+        val gotHash = digest.digest().joinToString("") { "%02x".format(it) }
+        if (gotHash != expectedHash) {
+            tmp.delete()
+            error("APK SHA-256 mismatch: got $gotHash, want $expectedHash")
         }
         if (!tmp.renameTo(target)) {
             tmp.copyTo(target, overwrite = true)

@@ -7,9 +7,11 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -18,6 +20,15 @@ import (
 	"github.com/duq-ecosystem/duq/pkg/node"
 	"github.com/duq-ecosystem/duq/pkg/node/local"
 )
+
+const maxClaimResponseBytes = 16 << 10
+
+var claimHTTPClient = &http.Client{Timeout: 20 * time.Second}
+
+type limitedReadCloser struct {
+	io.Reader
+	io.Closer
+}
 
 // InviteTarget holds the parsed core origin URL and one-time invite token.
 type InviteTarget struct {
@@ -80,10 +91,33 @@ type StatusListener interface {
 
 // Session wraps a running mobile node session and its gRPC client connection.
 type Session struct {
-	cancel context.CancelFunc
-	ctrl   *node.VoiceController
-	done   chan error
-	conn   *grpc.ClientConn
+	cancel   context.CancelFunc
+	ctrl     *node.VoiceController
+	done     chan struct{}
+	runErr   error
+	conn     *grpc.ClientConn
+	stopOnce sync.Once
+	stopErr  error
+}
+
+func newBridgeLogger(w io.Writer) *slog.Logger {
+	if w == nil {
+		w = os.Stderr
+	}
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			k := strings.ToLower(a.Key)
+			if strings.Contains(k, "key") ||
+				strings.Contains(k, "token") ||
+				strings.Contains(k, "secret") ||
+				strings.Contains(k, "password") ||
+				strings.Contains(k, "authorization") {
+				return slog.String(a.Key, "[REDACTED]")
+			}
+			return a
+		},
+	}))
 }
 
 // ParseInvite extracts the core origin and invite token from a duq://pair deep-link or install URL.
@@ -100,17 +134,19 @@ func ClaimInvite(origin, token string) (*ClaimedNode, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	client := &http.Client{Timeout: 20 * time.Second}
 	post := func(reqCtx context.Context, claimURL string) (int, io.ReadCloser, error) {
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, claimURL, http.NoBody)
 		if err != nil {
 			return 0, nil, err
 		}
-		resp, err := client.Do(req)
+		resp, err := claimHTTPClient.Do(req)
 		if err != nil {
 			return 0, nil, err
 		}
-		return resp.StatusCode, resp.Body, nil
+		return resp.StatusCode, &limitedReadCloser{
+			Reader: io.LimitReader(resp.Body, maxClaimResponseBytes),
+			Closer: resp.Body,
+		}, nil
 	}
 	claimed, err := node.Claim(ctx, post, origin, token)
 	if err != nil {
@@ -180,7 +216,7 @@ func StartSession(cfg *NodeConfig, audio AudioBridge, listener StatusListener) (
 		Revision:     rev,
 		OS:           "android",
 		Arch:         runtime.GOARCH,
-		Log:          slog.New(slog.DiscardHandler),
+		Log:          newBridgeLogger(os.Stderr),
 		TellReady:    func(context.Context) error { return nil },
 		VoiceControl: ctrl,
 		Files:        local.NewFiles(cfg.FilesRoot),
@@ -195,11 +231,13 @@ func StartSession(cfg *NodeConfig, audio AudioBridge, listener StatusListener) (
 			OnActive: wrapActiveListener(listener),
 		}
 	}
-	done := make(chan error, 1)
+	done := make(chan struct{})
+	sess := &Session{cancel: cancel, ctrl: ctrl, done: done, conn: conn}
 	go func() {
-		done <- node.Run(runCtx, conn, n, key)
+		defer close(done)
+		sess.runErr = node.Run(runCtx, conn, n, key)
 	}()
-	return &Session{cancel: cancel, ctrl: ctrl, done: done, conn: conn}, nil
+	return sess, nil
 }
 
 func wrapHudListener(listener StatusListener) func(node.HudSnapshot) {
@@ -231,18 +269,21 @@ func wrapActiveListener(listener StatusListener) func(bool) {
 	}
 }
 
-// Stop shuts down the running node session and closes its gRPC connection.
+// Stop shuts down the running node session and closes its gRPC connection idempotently.
 func (s *Session) Stop() error {
 	if s == nil {
 		return nil
 	}
-	s.cancel()
-	err1 := <-s.done
-	var err2 error
-	if s.conn != nil {
-		err2 = s.conn.Close()
-	}
-	return errors.Join(err1, err2)
+	s.stopOnce.Do(func() {
+		s.cancel()
+		<-s.done
+		var closeErr error
+		if s.conn != nil {
+			closeErr = s.conn.Close()
+		}
+		s.stopErr = errors.Join(s.runErr, closeErr)
+	})
+	return s.stopErr
 }
 
 // Await blocks until the node session exits.
@@ -250,7 +291,8 @@ func (s *Session) Await() error {
 	if s == nil {
 		return nil
 	}
-	return <-s.done
+	<-s.done
+	return s.runErr
 }
 
 // TriggerListen opens an active call/listening window immediately (Call Duq / Push-to-Talk).
@@ -292,41 +334,68 @@ type bridgeRecorder struct {
 }
 
 func (r bridgeRecorder) Capture(ctx context.Context) (io.ReadCloser, error) {
-	return &pcmReader{done: ctx.Done(), ctxErr: ctx.Err, bridge: r.bridge}, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	reader := &pcmReader{ctx: ctx, bridge: r.bridge}
+	reader.stopAfter = context.AfterFunc(ctx, func() {
+		_ = reader.Close()
+	})
+	return reader, nil
 }
 
 type pcmReader struct {
-	done   <-chan struct{}
-	ctxErr func() error
-	bridge AudioBridge
-	mu     sync.Mutex
-	closed bool
+	ctx       context.Context
+	bridge    AudioBridge
+	stopAfter func() bool
+	closed    atomic.Bool
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (p *pcmReader) Read(buf []byte) (int, error) {
-	select {
-	case <-p.done:
-		return 0, p.ctxErr()
-	default:
+	if err := p.ctx.Err(); err != nil {
+		return 0, err
 	}
-	p.mu.Lock()
-	closed := p.closed
-	p.mu.Unlock()
-	if closed {
+	if p.closed.Load() {
 		return 0, io.EOF
 	}
-	return p.bridge.ReadPCM(buf)
+	n, err := p.bridge.ReadPCM(buf)
+	if ctxErr := p.ctx.Err(); ctxErr != nil {
+		return 0, ctxErr
+	}
+	if p.closed.Load() {
+		return 0, io.EOF
+	}
+	if err != nil {
+		if isEOFError(err) {
+			return 0, io.EOF
+		}
+		return 0, err
+	}
+	if n <= 0 {
+		return 0, io.EOF
+	}
+	return n, nil
 }
 
 func (p *pcmReader) Close() error {
-	p.mu.Lock()
-	already := p.closed
-	p.closed = true
-	p.mu.Unlock()
-	if already {
-		return nil
+	p.closed.Store(true)
+	if p.stopAfter != nil {
+		p.stopAfter()
 	}
-	return p.bridge.StopCapture()
+	p.closeOnce.Do(func() {
+		p.closeErr = p.bridge.StopCapture()
+	})
+	return p.closeErr
+}
+
+func isEOFError(err error) bool {
+	if errors.Is(err, io.EOF) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "eofexception") || msg == "eof" || strings.HasSuffix(msg, ": eof")
 }
 
 type bridgePlayer struct {

@@ -1,12 +1,18 @@
 package ai.duq.node
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.io.File
+import java.security.GeneralSecurityException
+import javax.crypto.KeyGenerator
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -37,5 +43,85 @@ class NodeConfigStoreTest {
 
         store.clear()
         assertNull(store.load())
+    }
+
+    @Test
+    fun androidKeystoreCipherFailsWithoutPlaintextFallbackWhenKeystoreUnavailable() {
+        val provider = AndroidKeystoreCipherProvider()
+        assertThrows(IllegalStateException::class.java) {
+            provider.encrypt("secret-node-key".toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    @Test
+    fun androidKeystoreCipherAes256GcmFramingAndTamperValidation() {
+        val secretKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val provider = AndroidKeystoreCipherProvider(keyProvider = { secretKey })
+        val plain = "0123456789abcdef".repeat(4).toByteArray(Charsets.UTF_8)
+
+        val enc1 = provider.encrypt(plain)
+        val enc2 = provider.encrypt(plain)
+
+        assertEquals(1, enc1[0].toInt())
+        assertEquals(12, enc1[1].toInt())
+        assertEquals(2 + 12 + plain.size + 16, enc1.size)
+        assertFalse("AES-GCM must generate a fresh IV per encryption", enc1.contentEquals(enc2))
+        assertArrayEquals(plain, provider.decrypt(enc1))
+
+        // Empty ciphertext
+        assertThrows(IllegalArgumentException::class.java) {
+            provider.decrypt(ByteArray(0))
+        }
+        // Legacy plaintext fallback header (version 0) MUST be rejected
+        assertThrows(IllegalArgumentException::class.java) {
+            provider.decrypt(byteArrayOf(0) + plain)
+        }
+        // Unknown version
+        assertThrows(IllegalArgumentException::class.java) {
+            provider.decrypt(enc1.copyOf().apply { this[0] = 2 })
+        }
+        // Invalid IV length
+        assertThrows(IllegalArgumentException::class.java) {
+            provider.decrypt(enc1.copyOf().apply { this[1] = 8 })
+        }
+        // Truncated ciphertext shorter than header + IV + 128-bit tag
+        assertThrows(IllegalArgumentException::class.java) {
+            provider.decrypt(ByteArray(2 + 12 + 15).apply {
+                this[0] = 1
+                this[1] = 12
+            })
+        }
+        // Tampered GCM authentication tag
+        assertThrows(GeneralSecurityException::class.java) {
+            val tampered = enc1.copyOf()
+            tampered[tampered.lastIndex] = (tampered.last().toInt() xor 0x01).toByte()
+            provider.decrypt(tampered)
+        }
+    }
+
+    @Test
+    fun loadReturnsNullWhenCiphertextCorruptedOrFieldsBlank() {
+        val ctx = RuntimeEnvironment.getApplication()
+        val secretKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val store = NodeConfigStore(ctx, AndroidKeystoreCipherProvider(keyProvider = { secretKey }))
+
+        File(ctx.filesDir, "duq-node.json").writeText(
+            """{"name":"pixel-9","coreAddr":"duq.example.com:9090","nodeKeyEnc":"AAAA","tlsPin":"pin"}""",
+        )
+        assertNull(store.load())
+
+        store.save(
+            NodeCredentials(
+                id = "1",
+                name = "   ",
+                title = "",
+                coreAddr = "duq.example.com:9090",
+                nodeKey = "a".repeat(64),
+                tlsPin = "pin",
+                clientOrigin = "",
+            ),
+        )
+        assertNull(store.load())
+        store.clear()
     }
 }
