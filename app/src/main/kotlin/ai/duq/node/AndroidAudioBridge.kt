@@ -11,6 +11,7 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.MicrophoneDirection
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
@@ -216,6 +217,11 @@ class AndroidAudioBridge(
                     NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true }
                 }.getOrNull()
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching {
+                    rec.setPreferredMicrophoneDirection(MicrophoneDirection.MIC_DIRECTION_TOWARDS_USER)
+                }
+            }
             rec.startRecording()
             capturing.set(true)
             audioRecord = rec
@@ -247,7 +253,6 @@ class AndroidAudioBridge(
                 )
                 .setBufferSizeInBytes(minBuf)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .build()
             track.play()
             playing.set(true)

@@ -15,3 +15,10 @@
 #### Scenario: Hang-up teardown, error forwarding, and cache-busted update checks pass unit tests
 - **WHEN** `NodeForegroundServiceTest` and `ApkUpdaterTest` run under `./gradlew testDebugUnitTest`
 - **THEN** `ACTION_HANG_UP` synchronously clears `callActive`, invokes `stopListen`, and restores `MODE_NORMAL`, `ACTION_REPORT_ERROR` forwards messages to `session.reportError`, and `ApkUpdater` appends cache-busting query parameters with `Cache-Control: no-cache` and evaluates `isUpdateAvailable` accurately
+
+### Requirement: VoIP communication mixer DSP alignment and system-bar padding
+`AndroidAudioBridge` SHALL keep `AudioTrack` on Android's VoIP communication mixer (omitting `PERFORMANCE_MODE_LOW_LATENCY` so hardware DSP AEC/NS retains its playback reference tap) and SHALL request `MicrophoneDirection.MIC_DIRECTION_TOWARDS_USER` on API 29+. `DuqNodeScreen` SHALL apply `.systemBarsPadding()` inside the root screen column.
+
+#### Scenario: Audio bridge and Compose screen compile and pass unit and lint checks
+- **WHEN** `./gradlew testDebugUnitTest lintDebug` runs
+- **THEN** `AndroidAudioBridgeTest` passes and `lintDebug` reports zero errors

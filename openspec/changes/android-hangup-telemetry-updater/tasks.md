@@ -11,4 +11,5 @@
 ## 3. Anti-Cache Auto-Check APK Updater
 
 - [x] 3.1 Add cache-busting query parameters, `Cache-Control: no-cache` headers, and `isUpdateAvailable` helper in `ApkUpdater.kt`, verified in `ApkUpdaterTest`.
-- [x] 3.2 Auto-check for updates in `MainActivity.onResume`, display a top update banner when a newer build is available, and preflight `canRequestPackageInstalls()` before launching package install.
+- [x] 3.2 Auto-check for updates in `MainActivity.onResume`, display a top update banner when a newer build is available, preflight `canRequestPackageInstalls()` before launching package install, and apply `.systemBarsPadding()` on `DuqNodeScreen`.
+- [x] 3.3 Omit `PERFORMANCE_MODE_LOW_LATENCY` on `AudioTrack` so hardware VoIP DSP AEC/NS keeps its reference tap, and set `MicrophoneDirection.MIC_DIRECTION_TOWARDS_USER` on API 29+ in `AndroidAudioBridge`.
