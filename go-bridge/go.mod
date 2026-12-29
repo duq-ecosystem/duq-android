@@ -3,7 +3,7 @@ module github.com/duq-ecosystem/duq-android/bridge
 go 1.27.5
 
 require (
-	github.com/duq-ecosystem/duq v0.0.0-20261229162356-b05cef7c9279
+	github.com/duq-ecosystem/duq v0.0.0-20261229170829-4ac3e79e8a80
 	google.golang.org/genproto v0.0.0-20261221170044-6871568f69e5
 	google.golang.org/grpc v1.86.0
 )
