@@ -249,6 +249,8 @@ func TestStartSessionValidationAndIdempotentStop(t *testing.T) {
 	var nilSess *Session
 	nilSess.TriggerListen()
 	nilSess.StopListen()
+	nilSess.AcceptCall()
+	nilSess.DeclineCall()
 	nilSess.SetMuted(true)
 	nilSess.ReportError("ignored")
 	if nilSess.ToggleMute() || nilSess.Muted() {
@@ -278,6 +280,8 @@ func TestStartSessionValidationAndIdempotentStop(t *testing.T) {
 		t.Fatalf("expected ToggleMute() to enable mute")
 	}
 	sess.SetMuted(false)
+	sess.AcceptCall()
+	sess.DeclineCall()
 	sess.ReportError("AudioRecord failed (-3)")
 
 	stopDone := make(chan struct{})

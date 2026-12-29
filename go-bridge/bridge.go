@@ -299,6 +299,20 @@ func (s *Session) StopListen() {
 	}
 }
 
+// AcceptCall accepts an incoming ringing call from core.
+func (s *Session) AcceptCall() {
+	if s != nil {
+		s.ctrl.AcceptCall()
+	}
+}
+
+// DeclineCall declines an incoming ringing call and returns to idle standby.
+func (s *Session) DeclineCall() {
+	if s != nil {
+		s.ctrl.DeclineCall()
+	}
+}
+
 // SetMuted sets the local microphone mute state.
 func (s *Session) SetMuted(muted bool) {
 	if s != nil {

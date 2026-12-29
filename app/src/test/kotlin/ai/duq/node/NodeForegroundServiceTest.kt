@@ -61,6 +61,19 @@ class NodeForegroundServiceTest {
 
         val phaseChanged = nextFrame.copy(phase = "thinking")
         assertFalse(base.notificationSignature() == phaseChanged.notificationSignature())
+
+        val ringingA = NodeRuntimeState(
+            running = true,
+            connected = true,
+            callActive = false,
+            phase = "ringing",
+            statusText = "Reminder: standup",
+        )
+        val ringingB = ringingA.copy(statusText = "Reminder: call mom")
+        assertFalse(ringingA.notificationSignature() == ringingB.notificationSignature())
+
+        val ringingAssistant = ringingA.copy(statusText = "", assistantText = "Calendar alert")
+        assertFalse(ringingA.notificationSignature() == ringingAssistant.notificationSignature())
     }
 
     @Test
@@ -84,6 +97,8 @@ class NodeForegroundServiceTest {
         class FakeHandle : NodeSessionHandle {
             var triggerCount = 0
             var stopListenCount = 0
+            var acceptCount = 0
+            var declineCount = 0
             var stopCount = 0
             var muted = false
             val reportedErrors = CopyOnWriteArrayList<String>()
@@ -92,6 +107,12 @@ class NodeForegroundServiceTest {
             }
             override fun stopListen() {
                 stopListenCount++
+            }
+            override fun acceptCall() {
+                acceptCount++
+            }
+            override fun declineCall() {
+                declineCount++
             }
             override fun toggleMute(): Boolean {
                 muted = !muted
@@ -205,5 +226,112 @@ class NodeForegroundServiceTest {
         assertEquals(0f, normalizeMicMeter(0.2f, callActive = true, muted = true), 0.001f)
         assertTrue(normalizeMicMeter(0.12f, callActive = true, muted = false) > 0.3f)
         assertEquals(1f, normalizeMicMeter(0.9f, callActive = true, muted = false), 0.001f)
+    }
+
+    @Test
+    fun incomingCallRingingBuildsCallNotificationAndHandlesAcceptAndDecline() {
+        val app = RuntimeEnvironment.getApplication()
+        val shadowApp = shadowOf(app)
+        shadowApp.grantPermissions(Manifest.permission.RECORD_AUDIO)
+
+        NodeConfigStore(app, plainCipher).save(
+            NodeCredentials(
+                id = "node-1",
+                name = "pixel-9",
+                title = "Pixel 9",
+                coreAddr = "duq.example.com:9090",
+                nodeKey = "a".repeat(64),
+                tlsPin = "sha256/pin",
+                clientOrigin = "https://duq.example.com",
+            ),
+        )
+
+        class FakeHandle : NodeSessionHandle {
+            var acceptCount = 0
+            var declineCount = 0
+            override fun triggerListen() {}
+            override fun stopListen() {}
+            override fun acceptCall() {
+                acceptCount++
+            }
+            override fun declineCall() {
+                declineCount++
+            }
+            override fun toggleMute(): Boolean = false
+            override fun reportError(msg: String) {}
+            override fun stop() {}
+        }
+
+        val handles = CopyOnWriteArrayList<FakeHandle>()
+        var latestCallbacks: SessionCallbacks? = null
+        val controller = Robolectric.buildService(NodeForegroundService::class.java).create()
+        val service = controller.get()
+        service.cipherProviderOverride = plainCipher
+        service.sessionStarter = { _, _, cb ->
+            latestCallbacks = cb
+            FakeHandle().also { handles.add(it) }
+        }
+
+        service.onStartCommand(Intent(app, NodeForegroundService::class.java).apply {
+            action = NodeForegroundService.ACTION_START
+        }, 0, 1)
+        service.awaitIdleForTest()
+
+        val cb = requireNotNull(latestCallbacks)
+        cb.onHud(
+            HudSnapshotData(
+                connected = true,
+                callActive = false,
+                phase = "ringing",
+                statusText = "Morning brief ready",
+            ),
+        )
+
+        val nm = app.getSystemService(NotificationManager::class.java)
+        val callChannel = nm.getNotificationChannel(NodeForegroundService.CALL_CHANNEL_ID)
+        assertNotNull(callChannel)
+        assertEquals(NotificationManager.IMPORTANCE_HIGH, callChannel.importance)
+
+        val notif = shadowOf(nm).allNotifications.last()
+        assertEquals(NodeForegroundService.CALL_CHANNEL_ID, notif.channelId)
+        assertEquals(Notification.CATEGORY_CALL, notif.category)
+        assertNotNull(notif.fullScreenIntent)
+        assertEquals("Incoming call from Duq", notif.extras.getString(Notification.EXTRA_TITLE))
+        assertEquals("Morning brief ready", notif.extras.getString(Notification.EXTRA_TEXT))
+        assertEquals(listOf("Accept", "Decline"), notif.actions.map { it.title.toString() })
+
+        // Decline clears ringing phase and calls session.declineCall()
+        service.onStartCommand(Intent(app, NodeForegroundService::class.java).apply {
+            action = NodeForegroundService.ACTION_DECLINE_CALL
+        }, 0, 2)
+        assertEquals("idle", NodeForegroundService.state.value.phase)
+        service.awaitIdleForTest()
+        assertEquals(1, handles[0].declineCount)
+
+        // Accept with RECORD_AUDIO granted configures audio mode and calls session.acceptCall()
+        service.onStartCommand(Intent(app, NodeForegroundService::class.java).apply {
+            action = NodeForegroundService.ACTION_ACCEPT_CALL
+        }, 0, 3)
+        service.awaitIdleForTest()
+        val audioManager = app.getSystemService(AudioManager::class.java)
+        assertEquals(AudioManager.MODE_IN_COMMUNICATION, audioManager.mode)
+        assertEquals(1, handles[0].acceptCount)
+
+        // Accept without RECORD_AUDIO launches MainActivity for permission and does not accept yet
+        shadowApp.denyPermissions(Manifest.permission.RECORD_AUDIO)
+        service.onStartCommand(Intent(app, NodeForegroundService::class.java).apply {
+            action = NodeForegroundService.ACTION_ACCEPT_CALL
+        }, 0, 4)
+        service.awaitIdleForTest()
+        assertEquals(1, handles[0].acceptCount)
+        val startedActivity = shadowApp.nextStartedActivity
+        assertNotNull(startedActivity)
+        assertTrue(startedActivity.getBooleanExtra(MainActivity.EXTRA_ACCEPT_INCOMING_CALL, false))
+
+        service.onStartCommand(Intent(app, NodeForegroundService::class.java).apply {
+            action = NodeForegroundService.ACTION_STOP
+        }, 0, 5)
+        service.awaitIdleForTest()
+        controller.destroy()
     }
 }

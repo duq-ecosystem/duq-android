@@ -55,6 +55,7 @@ internal data class NotificationSignature(
     val muted: Boolean,
     val statusText: String,
     val error: String,
+    val ringingReason: String = "",
 )
 
 internal fun NodeRuntimeState.notificationSignature(): NotificationSignature =
@@ -66,6 +67,11 @@ internal fun NodeRuntimeState.notificationSignature(): NotificationSignature =
         muted = muted,
         statusText = statusText,
         error = error,
+        ringingReason = if (phase.equals("ringing", ignoreCase = true) && !callActive) {
+            statusText.ifBlank { assistantText }
+        } else {
+            ""
+        },
     )
 
 internal fun normalizeMicMeter(rms: Float, callActive: Boolean, muted: Boolean): Float {
@@ -76,6 +82,8 @@ internal fun normalizeMicMeter(rms: Float, callActive: Boolean, muted: Boolean):
 internal interface NodeSessionHandle {
     fun triggerListen()
     fun stopListen()
+    fun acceptCall()
+    fun declineCall()
     fun toggleMute(): Boolean
     fun reportError(msg: String)
     fun stop()
@@ -110,6 +118,8 @@ internal interface SessionCallbacks {
 private class GoBridgeSessionHandle(private val inner: Session) : NodeSessionHandle {
     override fun triggerListen() = inner.triggerListen()
     override fun stopListen() = inner.stopListen()
+    override fun acceptCall() = inner.acceptCall()
+    override fun declineCall() = inner.declineCall()
     override fun toggleMute(): Boolean = inner.toggleMute()
     override fun reportError(msg: String) = inner.reportError(msg)
     override fun stop() {
@@ -123,6 +133,8 @@ class NodeForegroundService : Service() {
         const val ACTION_STOP = "ai.duq.node.action.STOP"
         const val ACTION_PUSH_TO_TALK = "ai.duq.node.action.PUSH_TO_TALK"
         const val ACTION_HANG_UP = "ai.duq.node.action.HANG_UP"
+        const val ACTION_ACCEPT_CALL = "ai.duq.node.ACCEPT_CALL"
+        const val ACTION_DECLINE_CALL = "ai.duq.node.DECLINE_CALL"
         const val ACTION_TOGGLE_MUTE = "ai.duq.node.action.TOGGLE_MUTE"
         const val ACTION_TOGGLE_SPEAKER = "ai.duq.node.action.TOGGLE_SPEAKER"
         const val ACTION_REPORT_ERROR = "ai.duq.node.action.REPORT_ERROR"
@@ -130,6 +142,7 @@ class NodeForegroundService : Service() {
         const val EXTRA_ERROR_MESSAGE = "error_message"
 
         private const val CHANNEL_ID = "duq_node_service"
+        internal const val CALL_CHANNEL_ID = "duq_node_incoming_call"
         private const val NOTIFICATION_ID = 1001
         private const val CALL_WAKELOCK_TIMEOUT_MS = 60 * 60 * 1000L
 
@@ -167,6 +180,21 @@ class NodeForegroundService : Service() {
             runCatching {
                 context.startService(
                     Intent(context, NodeForegroundService::class.java).apply { action = ACTION_HANG_UP },
+                )
+            }
+        }
+
+        fun acceptCall(context: Context) {
+            val intent = Intent(context, NodeForegroundService::class.java).apply {
+                action = ACTION_ACCEPT_CALL
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun declineCall(context: Context) {
+            runCatching {
+                context.startService(
+                    Intent(context, NodeForegroundService::class.java).apply { action = ACTION_DECLINE_CALL },
                 )
             }
         }
@@ -312,6 +340,42 @@ class NodeForegroundService : Service() {
                 }
                 return START_STICKY
             }
+            ACTION_ACCEPT_CALL -> {
+                if (!hasRecordAudioPermission()) {
+                    promoteForeground(callActive = false)
+                    launchMainActivityForIncomingCallAccept()
+                    serviceScope.launch {
+                        ensureStarted()
+                        val errMsg = "Microphone permission required"
+                        _state.update { it.copy(error = errMsg) }
+                        session?.reportError(errMsg)
+                        updateNotification()
+                    }
+                    return START_STICKY
+                }
+                promoteToActiveCallService()
+                serviceScope.launch {
+                    ensureStarted()
+                    audioBridge?.prepareCallAudio(_state.value.speakerphone)
+                    acquireLocks()
+                    session?.acceptCall()
+                }
+                return START_STICKY
+            }
+            ACTION_DECLINE_CALL -> {
+                _state.update { prev ->
+                    if (prev.phase.equals("ringing", ignoreCase = true) && !prev.callActive) {
+                        prev.copy(phase = "idle", micLevel = 0f)
+                    } else {
+                        prev
+                    }
+                }
+                updateNotification()
+                serviceScope.launch {
+                    session?.declineCall()
+                }
+                return START_STICKY
+            }
             ACTION_REPORT_ERROR -> {
                 val msg = intent.getStringExtra(EXTRA_ERROR_MESSAGE).orEmpty().trim()
                 if (msg.isNotEmpty()) {
@@ -350,6 +414,22 @@ class NodeForegroundService : Service() {
     private fun configStore(): NodeConfigStore {
         val override = cipherProviderOverride
         return if (override != null) NodeConfigStore(this, override) else NodeConfigStore(this)
+    }
+
+    private fun promoteToActiveCallService() {
+        promoteForeground(callActive = true)
+    }
+
+    private fun launchMainActivityForIncomingCallAccept() {
+        runCatching {
+            startActivity(
+                Intent(this, MainActivity::class.java).apply {
+                    action = MainActivity.ACTION_ACCEPT_INCOMING_CALL
+                    putExtra(MainActivity.EXTRA_ACCEPT_INCOMING_CALL, true)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                },
+            )
+        }
     }
 
     private fun promoteForeground(callActive: Boolean) {
@@ -565,7 +645,13 @@ class NodeForegroundService : Service() {
             "Duq Node",
             NotificationManager.IMPORTANCE_LOW,
         )
+        val callCh = NotificationChannel(
+            CALL_CHANNEL_ID,
+            "Incoming Calls",
+            NotificationManager.IMPORTANCE_HIGH,
+        )
         mgr?.createNotificationChannel(ch)
+        mgr?.createNotificationChannel(callCh)
     }
 
     private fun updateNotification() {
@@ -590,6 +676,37 @@ class NodeForegroundService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        if (st.phase.equals("ringing", ignoreCase = true) && !st.callActive) {
+            val acceptIntent = PendingIntent.getActivity(
+                this,
+                5,
+                Intent(this, MainActivity::class.java).apply {
+                    action = MainActivity.ACTION_ACCEPT_INCOMING_CALL
+                    putExtra(MainActivity.EXTRA_ACCEPT_INCOMING_CALL, true)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val declineIntent = PendingIntent.getService(
+                this,
+                6,
+                Intent(this, NodeForegroundService::class.java).apply { action = ACTION_DECLINE_CALL },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val callText = st.statusText.ifBlank { st.assistantText.ifBlank { "Incoming voice call" } }
+            return NotificationCompat.Builder(this, CALL_CHANNEL_ID)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("Incoming call from Duq")
+                .setContentText(callText)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setFullScreenIntent(openIntent, true)
+                .setContentIntent(openIntent)
+                .setOngoing(true)
+                .addAction(0, "Accept", acceptIntent)
+                .addAction(0, "Decline", declineIntent)
+                .build()
+        }
         val pttIntent = PendingIntent.getService(
             this,
             1,

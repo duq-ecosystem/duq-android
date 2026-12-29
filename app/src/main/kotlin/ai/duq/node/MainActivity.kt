@@ -63,6 +63,11 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        const val ACTION_ACCEPT_INCOMING_CALL = "ai.duq.node.ACCEPT_INCOMING_CALL"
+        const val EXTRA_ACCEPT_INCOMING_CALL = "accept_incoming_call"
+    }
+
     private val updater = ApkUpdater()
 
     private var credsState by mutableStateOf<NodeCredentials?>(null)
@@ -73,12 +78,20 @@ class MainActivity : ComponentActivity() {
     private var pendingInstallApk: File? = null
     private var noticeText by mutableStateOf("")
     private var pendingCallAfterPermission = false
+    private var pendingAcceptAfterPermission = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { grants ->
         val micGranted = grants[Manifest.permission.RECORD_AUDIO] == true || hasRecordAudioPermission()
-        if (pendingCallAfterPermission) {
+        if (pendingAcceptAfterPermission) {
+            pendingAcceptAfterPermission = false
+            if (micGranted && credsState != null) {
+                NodeForegroundService.acceptCall(this)
+            } else if (!micGranted) {
+                noticeText = "Microphone permission is required for voice calls"
+            }
+        } else if (pendingCallAfterPermission) {
             pendingCallAfterPermission = false
             if (micGranted && credsState != null) {
                 NodeForegroundService.pushToTalk(this)
@@ -116,6 +129,8 @@ class MainActivity : ComponentActivity() {
                     onStop = { NodeForegroundService.stop(this) },
                     onCallDuq = { startVoiceCall() },
                     onHangUp = { NodeForegroundService.hangUp(this) },
+                    onAcceptCall = { acceptIncomingCall() },
+                    onDeclineCall = { NodeForegroundService.declineCall(this) },
                     onToggleMute = { NodeForegroundService.toggleMute(this) },
                     onToggleSpeaker = { NodeForegroundService.toggleSpeaker(this) },
                     onCheckUpdate = { checkUpdate() },
@@ -162,7 +177,15 @@ class MainActivity : ComponentActivity() {
             PackageManager.PERMISSION_GRANTED
 
     private fun handleIntent(intent: Intent?) {
-        val data = intent?.data ?: return
+        if (intent == null) return
+        if (intent.action == ACTION_ACCEPT_INCOMING_CALL ||
+            intent.getBooleanExtra(EXTRA_ACCEPT_INCOMING_CALL, false)
+        ) {
+            intent.removeExtra(EXTRA_ACCEPT_INCOMING_CALL)
+            acceptIncomingCall()
+            return
+        }
+        val data = intent.data ?: return
         if (data.scheme == "duq" && data.host == "pair") {
             val raw = data.toString()
             inviteInput = raw
@@ -195,6 +218,18 @@ class MainActivity : ComponentActivity() {
         }
         noticeText = ""
         NodeForegroundService.pushToTalk(this)
+    }
+
+    private fun acceptIncomingCall() {
+        if (credsState == null) return
+        if (!hasRecordAudioPermission()) {
+            pendingAcceptAfterPermission = true
+            noticeText = "Grant microphone access to accept voice call"
+            permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+            return
+        }
+        noticeText = ""
+        NodeForegroundService.acceptCall(this)
     }
 
     private fun pairFromInput(raw: String) {
@@ -315,6 +350,8 @@ private fun DuqNodeScreen(
     onStop: () -> Unit,
     onCallDuq: () -> Unit,
     onHangUp: () -> Unit,
+    onAcceptCall: () -> Unit,
+    onDeclineCall: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleSpeaker: () -> Unit,
     onCheckUpdate: () -> Unit,
@@ -422,6 +459,8 @@ private fun DuqNodeScreen(
                 runtime = runtime,
                 onCallDuq = onCallDuq,
                 onHangUp = onHangUp,
+                onAcceptCall = onAcceptCall,
+                onDeclineCall = onDeclineCall,
                 onToggleMute = onToggleMute,
                 onToggleSpeaker = onToggleSpeaker,
             )
@@ -490,6 +529,8 @@ private fun VoiceCard(
     runtime: NodeRuntimeState,
     onCallDuq: () -> Unit,
     onHangUp: () -> Unit,
+    onAcceptCall: () -> Unit,
+    onDeclineCall: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleSpeaker: () -> Unit,
 ) {
@@ -525,20 +566,69 @@ private fun VoiceCard(
         )
 
         Spacer(Modifier.height(12.dp))
-        Button(
-            onClick = if (runtime.callActive) onHangUp else onCallDuq,
-            modifier = Modifier.fillMaxWidth().height(48.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = if (runtime.callActive) DuqColors.Danger else DuqColors.Yellow,
-                contentColor = if (runtime.callActive) DuqColors.Text else DuqColors.OnYellow,
-            ),
-            shape = RoundedCornerShape(10.dp),
-        ) {
+        val isRinging = runtime.phase.equals("ringing", ignoreCase = true) && !runtime.callActive
+        if (isRinging) {
+            val prompt = runtime.statusText.ifBlank {
+                runtime.assistantText.ifBlank { "Incoming voice call from Duq" }
+            }
             Text(
-                text = if (runtime.callActive) "Hang up" else "Call Duq",
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
+                text = prompt,
+                color = DuqColors.Text,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
             )
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = onAcceptCall,
+                    modifier = Modifier.weight(1f).height(48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = DuqColors.Ok,
+                        contentColor = DuqColors.OnYellow,
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Text(
+                        text = "Accept",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Button(
+                    onClick = onDeclineCall,
+                    modifier = Modifier.weight(1f).height(48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = DuqColors.Danger,
+                        contentColor = DuqColors.Text,
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Text(
+                        text = "Decline",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        } else {
+            Button(
+                onClick = if (runtime.callActive) onHangUp else onCallDuq,
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (runtime.callActive) DuqColors.Danger else DuqColors.Yellow,
+                    contentColor = if (runtime.callActive) DuqColors.Text else DuqColors.OnYellow,
+                ),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text(
+                    text = if (runtime.callActive) "Hang up" else "Call Duq",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
         }
 
         Spacer(Modifier.height(8.dp))
@@ -735,10 +825,17 @@ private fun PhaseBadge(
     callActive: Boolean,
     muted: Boolean,
 ) {
-    val normalized = if (!callActive) "idle" else phase.lowercase().ifBlank { "listening" }
+    val lowerPhase = phase.lowercase()
+    val normalized = when {
+        lowerPhase == "ringing" -> "ringing"
+        !callActive -> "idle"
+        else -> lowerPhase.ifBlank { "listening" }
+    }
     val (bgColor, dotColor, label) = when {
         callActive && muted && normalized == "listening" ->
             Triple(DuqColors.DangerSoft, DuqColors.Danger, "muted")
+        normalized == "ringing" ->
+            Triple(DuqColors.YellowSoft, DuqColors.Yellow, "ringing")
         normalized == "listening" ->
             Triple(DuqColors.OkSoft, DuqColors.Ok, "listening")
         normalized == "thinking" ->
