@@ -6,7 +6,7 @@
 
 ## What Changes
 
-- Upgrade `go-bridge/go.mod` to the `duq` commit carrying `AudioUp.hang_up`, `hungUpEpoch` stale-frame suppression, and `VoiceController.ReportError`, and expose `Session.ReportError(msg string)` in `go-bridge/bridge.go`.
+- Upgrade `go-bridge/go.mod` to the `duq` commit carrying `local.DialOptions` (`15s` / `5s` HTTP/2 PING keepalives across mobile 5G CGNAT), `AudioUp.hang_up`, `hungUpEpoch` stale-frame suppression, and `VoiceController.ReportError`, use `local.DialOptions(creds)` in `StartSession`, and expose `Session.ReportError(msg string)` in `go-bridge/bridge.go`.
 - Update `NodeForegroundService` (`ACTION_HANG_UP` and `ACTION_REPORT_ERROR`) so `Hang up` immediately transitions call state to idle, stops `session.stopListen()` and `audioBridge.stopCallAudio()`, releases call locks, and forwards client runtime/permission errors via `session.reportError`.
 - Add anti-cache request headers and cache-busting query parameters in `ApkUpdater`, `isUpdateAvailable(...)` comparison, automatic `onResume` update detection with a top update banner in `MainActivity`, `canRequestPackageInstalls()` preflight before package installation, and `.systemBarsPadding()` on `DuqNodeScreen` for Android 15/16 edge-to-edge status bars.
 - Keep `AudioTrack` on Android's VoIP communication mixer (omitting `PERFORMANCE_MODE_LOW_LATENCY` so hardware DSP AEC/NS retains its playback reference tap) in `AndroidAudioBridge`.

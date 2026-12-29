@@ -185,18 +185,7 @@ func StartSession(cfg *NodeConfig, audio AudioBridge, listener StatusListener) (
 	if err != nil {
 		return nil, err
 	}
-	conn, err := grpc.NewClient(
-		addr,
-		grpc.WithTransportCredentials(creds),
-		grpc.WithInitialWindowSize(16<<20),
-		grpc.WithInitialConnWindowSize(32<<20),
-		grpc.WithReadBufferSize(1<<20),
-		grpc.WithWriteBufferSize(1<<20),
-		grpc.WithDefaultCallOptions(
-			grpc.MaxCallRecvMsgSize(8<<20),
-			grpc.MaxCallSendMsgSize(8<<20),
-		),
-	)
+	conn, err := grpc.NewClient(addr, local.DialOptions(creds)...)
 	if err != nil {
 		return nil, err
 	}

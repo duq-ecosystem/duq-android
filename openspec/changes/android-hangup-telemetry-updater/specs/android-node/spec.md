@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Mobile Go bridge reuses pkg/node and pkg/node/local directly
-`go-bridge/` SHALL import current `github.com/duq-ecosystem/duq/pkg/node` and `pkg/node/local`, reuse a bounded HTTP client in `ClaimInvite`, emit redacted `slog` diagnostics to `os.Stderr` without secrets, cancel capture cleanly on context completion or JNI EOF, forward bounded client errors via `Session.ReportError`, and expose idempotent `Session.Stop` and `gomobile` bindings.
+`go-bridge/` SHALL import current `github.com/duq-ecosystem/duq/pkg/node` and `pkg/node/local`, dial `CoreAddr` with `local.DialOptions(creds)` (preserving `15s` / `5s` HTTP/2 PING keepalives across mobile CGNAT), reuse a bounded HTTP client in `ClaimInvite`, emit redacted `slog` diagnostics to `os.Stderr` without secrets, cancel capture cleanly on context completion or JNI EOF, forward bounded client errors via `Session.ReportError`, and expose idempotent `Session.Stop` and `gomobile` bindings.
 
 #### Scenario: Bridge claims invites and wraps pkg/node session lifecycle
 - **WHEN** `ParseInvite`, `ClaimInvite`, `bridgeRecorder.Capture`, `Session.ReportError`, and `Session.Stop` run under `go test -race ./...`
